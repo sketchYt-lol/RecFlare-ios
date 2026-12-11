@@ -3,7 +3,11 @@ name: Build RecFlareRedirect Tweak
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -14,6 +18,7 @@ jobs:
 
       - name: Install Theos and iOS SDK
         run: |
+          brew install ldid
           git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
           curl -sL https://github.com/theos/sdks/archive/master.tar.gz | tar -xz -C "$HOME/theos/sdks" --strip-components=1
 
@@ -29,3 +34,16 @@ jobs:
         with:
           name: RecFlareRedirect-iOS
           path: build_out/
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="v1.0.${{ github.run_number }}"
+          fi
+          gh release create "$TAG" build_out/RecFlareRedirect.dylib \
+            --title "RecFlareRedirect $TAG" \
+            --notes "LiveContainer tweak for Rec Room iOS (redirects recroom.net to RecFlare.net and ns.recroom.net to ns.recflare.net)."
