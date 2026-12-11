@@ -165,13 +165,28 @@ static void (*p_il2cpp_thread_detach)(void *thread);
 static void *(*p_il2cpp_string_new)(const char *str);
 static uint32_t (*p_il2cpp_gchandle_new)(void *obj, bool pinned);
 
+static BOOL IsAddressWritable(uintptr_t addr) {
+    vm_address_t regionAddr = (vm_address_t)addr;
+    vm_size_t regionSize = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t objectName = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(), &regionAddr, &regionSize, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &infoCount, &objectName);
+    if (kr != KERN_SUCCESS) return NO;
+    return (addr >= regionAddr && addr + sizeof(uintptr_t) <= regionAddr + regionSize && (info.protection & VM_PROT_WRITE) != 0);
+}
+
 static void ScanAndPatchUnityData(void) {
     if (!p_il2cpp_domain_get || !p_il2cpp_string_new) return;
     if (!p_il2cpp_domain_get()) return;
 
     void *probe = p_il2cpp_string_new("rf_probe");
-    if (!probe) return;
+    if (!probe) {
+        RFLog(@"[IL2CPP] Probe returned NULL");
+        return;
+    }
     void *stringKlass = *(void **)probe;
+    RFLog([NSString stringWithFormat:@"[IL2CPP] Probe OK, klass=%p", stringKlass]);
 
     uint32_t count = _dyld_image_count();
     for (uint32_t idx = 0; idx < count; idx++) {
@@ -182,6 +197,7 @@ static void ScanAndPatchUnityData(void) {
         const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(idx);
         if (!mh || mh->magic != MH_MAGIC_64) continue;
         intptr_t slide = _dyld_get_image_vmaddr_slide(idx);
+        RFLog([NSString stringWithFormat:@"[IL2CPP] Checking image %s", imgName]);
 
         uintptr_t cur = (uintptr_t)mh + sizeof(struct mach_header_64);
         for (uint32_t i = 0; i < mh->ncmds; i++) {
@@ -224,10 +240,11 @@ static void ScanAndPatchUnityData(void) {
                                     if (str && ([str rangeOfString:@"rec.net" options:NSCaseInsensitiveSearch].location != NSNotFound ||
                                                 [str rangeOfString:@"recroom.net" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
                                         NSString *rewritten = RewriteBareOrURLString(str);
-                                        if (rewritten) {
+                                        RFLog([NSString stringWithFormat:@"[IL2CPP] Found %@ -> %@", str, rewritten ?: @"(no rewrite)"]);
+                                        if (rewritten && IsAddressWritable(addr)) {
                                             void *newStr = p_il2cpp_string_new([rewritten UTF8String]);
                                             if (newStr) {
-                                                if (p_il2cpp_gchandle_new) p_il2cpp_gchandle_new(newStr, true);
+                                                if (p_il2cpp_gchandle_new) p_il2cpp_gchandle_new(newStr, false);
                                                 *(uintptr_t *)addr = (uintptr_t)newStr;
                                                 RFLog([NSString stringWithFormat:@"[IL2CPP] Patched %@ -> %@", str, rewritten]);
                                             }
