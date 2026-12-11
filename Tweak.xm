@@ -224,243 +224,6 @@ static void RebindImage(const struct mach_header *header,
     }
 }
 
-#pragma mark - Global-Metadata.dat Hook
-
-typedef struct {
-    uint32_t sanity;
-    int32_t version;
-    int32_t stringLiteralOffset;
-    int32_t stringLiteralSize;
-    int32_t stringLiteralDataOffset;
-    int32_t stringLiteralDataSize;
-} RFMetadataHeader;
-
-typedef struct {
-    uint32_t length;
-    int32_t dataIndex;
-} RFStringLiteral;
-
-static int (*orig_open)(const char *, int, ...);
-static int (*orig_openat)(int, const char *, int, ...);
-static FILE *(*orig_fopen)(const char *, const char *);
-static int (*orig_stat)(const char *, struct stat *);
-
-static pthread_mutex_t gMetaMutex = PTHREAD_MUTEX_INITIALIZER;
-static BOOL gMetaPrepared = NO;
-static char gPatchedMetaPath[1024] = {0};
-
-static BOOL IsGlobalMetadataPath(const char *path) {
-    if (!path) return NO;
-    size_t len = strlen(path);
-    const char *suffix = "global-metadata.dat";
-    size_t slen = strlen(suffix);
-    if (len < slen) return NO;
-    if (strcmp(path + len - slen, suffix) != 0) return NO;
-    if (len > slen && path[len - slen - 1] != '/') return NO;
-    return YES;
-}
-
-static const char *PreparePatchedMetadata(const char *origPath) {
-    if (!origPath || !orig_open) return origPath;
-
-    pthread_mutex_lock(&gMetaMutex);
-    if (gMetaPrepared) {
-        const char *res = (gPatchedMetaPath[0] != 0) ? gPatchedMetaPath : origPath;
-        pthread_mutex_unlock(&gMetaMutex);
-        return res;
-    }
-    gMetaPrepared = YES;
-
-    int fd = orig_open(origPath, O_RDONLY);
-    if (fd < 0) {
-        RFLog(@"[Metadata] Failed to open %s", origPath);
-        pthread_mutex_unlock(&gMetaMutex);
-        return origPath;
-    }
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(RFMetadataHeader)) {
-        close(fd);
-        pthread_mutex_unlock(&gMetaMutex);
-        return origPath;
-    }
-
-    size_t fileSize = (size_t)st.st_size;
-    uint8_t *buf = (uint8_t *)malloc(fileSize);
-    if (!buf) {
-        close(fd);
-        pthread_mutex_unlock(&gMetaMutex);
-        return origPath;
-    }
-
-    size_t totalRead = 0;
-    while (totalRead < fileSize) {
-        ssize_t n = read(fd, buf + totalRead, fileSize - totalRead);
-        if (n <= 0) break;
-        totalRead += (size_t)n;
-    }
-    close(fd);
-
-    if (totalRead != fileSize) {
-        free(buf);
-        pthread_mutex_unlock(&gMetaMutex);
-        return origPath;
-    }
-
-    RFMetadataHeader *hdr = (RFMetadataHeader *)buf;
-    RFLog(@"[Metadata] Loaded %s (size=%zu, sanity=0x%08x, ver=%d)",
-          origPath, fileSize, hdr->sanity, hdr->version);
-
-    if (hdr->sanity != 0xFAB11BAF ||
-        hdr->stringLiteralOffset < 0 || hdr->stringLiteralSize <= 0 ||
-        hdr->stringLiteralDataOffset < 0 || hdr->stringLiteralDataSize <= 0 ||
-        (size_t)hdr->stringLiteralOffset + (size_t)hdr->stringLiteralSize > fileSize ||
-        (size_t)hdr->stringLiteralDataOffset + (size_t)hdr->stringLiteralDataSize > fileSize) {
-        RFLog(@"[Metadata] Header check failed or obfuscated, skipping");
-        free(buf);
-        pthread_mutex_unlock(&gMetaMutex);
-        return origPath;
-    }
-
-    RFStringLiteral *literals = (RFStringLiteral *)(buf + hdr->stringLiteralOffset);
-    size_t literalCount = (size_t)hdr->stringLiteralSize / sizeof(RFStringLiteral);
-    uint8_t *strData = buf + hdr->stringLiteralDataOffset;
-
-    size_t appendCap = 65536;
-    size_t appendUsed = 0;
-    uint8_t *appendBuf = (uint8_t *)malloc(appendCap);
-    if (!appendBuf) {
-        free(buf);
-        pthread_mutex_unlock(&gMetaMutex);
-        return origPath;
-    }
-
-    int patchedCount = 0;
-    char srcTmp[4096];
-    char dstTmp[4096];
-
-    for (size_t i = 0; i < literalCount; i++) {
-        uint32_t len = literals[i].length;
-        int32_t dataIdx = literals[i].dataIndex;
-        if (len == 0 || len >= sizeof(srcTmp) - 1 || dataIdx < 0) continue;
-        if ((size_t)hdr->stringLiteralDataOffset + (size_t)dataIdx + (size_t)len > fileSize) continue;
-
-        memcpy(srcTmp, strData + dataIdx, len);
-        srcTmp[len] = 0;
-
-        size_t newLen = 0;
-        if (RewriteCStringLen(srcTmp, len, dstTmp, sizeof(dstTmp), &newLen)) {
-            if (appendUsed + newLen > appendCap) {
-                size_t nextCap = appendCap * 2;
-                while (nextCap < appendUsed + newLen) nextCap *= 2;
-                uint8_t *nextBuf = (uint8_t *)realloc(appendBuf, nextCap);
-                if (!nextBuf) break;
-                appendBuf = nextBuf;
-                appendCap = nextCap;
-            }
-
-            size_t newOffsetInFile = fileSize + appendUsed;
-            memcpy(appendBuf + appendUsed, dstTmp, newLen);
-            appendUsed += newLen;
-
-            literals[i].dataIndex = (int32_t)(newOffsetInFile - (size_t)hdr->stringLiteralDataOffset);
-            literals[i].length = (uint32_t)newLen;
-
-            if (patchedCount < 25) {
-                RFLog(@"[Metadata] Patched: %s -> %s", srcTmp, dstTmp);
-            }
-            patchedCount++;
-        }
-    }
-
-    RFLog(@"[Metadata] Total patched string literals: %d", patchedCount);
-
-    if (patchedCount > 0) {
-        const char *home = getenv("HOME");
-        char outPath[1024];
-        if (home && home[0] != 0) {
-            snprintf(outPath, sizeof(outPath), "%s/Library/Caches/recflare_metadata.dat", home);
-        } else {
-            snprintf(outPath, sizeof(outPath), "/tmp/recflare_metadata.dat");
-        }
-
-        int outFd = orig_open(outPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (outFd >= 0) {
-            size_t w1 = 0;
-            while (w1 < fileSize) {
-                ssize_t n = write(outFd, buf + w1, fileSize - w1);
-                if (n <= 0) break;
-                w1 += (size_t)n;
-            }
-            size_t w2 = 0;
-            while (w2 < appendUsed) {
-                ssize_t n = write(outFd, appendBuf + w2, appendUsed - w2);
-                if (n <= 0) break;
-                w2 += (size_t)n;
-            }
-            close(outFd);
-
-            if (w1 == fileSize && w2 == appendUsed) {
-                strncpy(gPatchedMetaPath, outPath, sizeof(gPatchedMetaPath) - 1);
-                gPatchedMetaPath[sizeof(gPatchedMetaPath) - 1] = 0;
-                RFLog(@"[Metadata] Saved patched file to %s", gPatchedMetaPath);
-            }
-        }
-    }
-
-    free(appendBuf);
-    free(buf);
-    const char *res = (gPatchedMetaPath[0] != 0) ? gPatchedMetaPath : origPath;
-    pthread_mutex_unlock(&gMetaMutex);
-    return res;
-}
-
-static int hook_open(const char *path, int oflag, ...) {
-    const char *target = path;
-    if (IsGlobalMetadataPath(path)) {
-        target = PreparePatchedMetadata(path);
-    }
-    if (oflag & O_CREAT) {
-        va_list ap;
-        va_start(ap, oflag);
-        mode_t mode = (mode_t)va_arg(ap, int);
-        va_end(ap);
-        return orig_open(target, oflag, mode);
-    }
-    return orig_open(target, oflag);
-}
-
-static int hook_openat(int dirfd, const char *path, int oflag, ...) {
-    const char *target = path;
-    if (IsGlobalMetadataPath(path)) {
-        target = PreparePatchedMetadata(path);
-    }
-    if (oflag & O_CREAT) {
-        va_list ap;
-        va_start(ap, oflag);
-        mode_t mode = (mode_t)va_arg(ap, int);
-        va_end(ap);
-        return orig_openat(dirfd, target, oflag, mode);
-    }
-    return orig_openat(dirfd, target, oflag);
-}
-
-static FILE *hook_fopen(const char *path, const char *mode) {
-    const char *target = path;
-    if (IsGlobalMetadataPath(path)) {
-        target = PreparePatchedMetadata(path);
-    }
-    return orig_fopen(target, mode);
-}
-
-static int hook_stat(const char *path, struct stat *buf) {
-    const char *target = path;
-    if (IsGlobalMetadataPath(path)) {
-        target = PreparePatchedMetadata(path);
-    }
-    return orig_stat(target, buf);
-}
-
 #pragma mark - C / Network / TLS Hooks
 
 static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
@@ -563,10 +326,6 @@ static void DyldImageAdded(const struct mach_header *header, intptr_t slide) {
     }
 
     struct RFRebinding rebindings[] = {
-        {"open", (void *)hook_open, (void **)&orig_open},
-        {"openat", (void *)hook_openat, (void **)&orig_openat},
-        {"fopen", (void *)hook_fopen, (void **)&orig_fopen},
-        {"stat", (void *)hook_stat, (void **)&orig_stat},
         {"getaddrinfo", (void *)hook_getaddrinfo, (void **)&orig_getaddrinfo},
         {"gethostbyname", (void *)hook_gethostbyname, (void **)&orig_gethostbyname},
         {"nw_endpoint_create_host", (void *)hook_nw_endpoint_create_host, (void **)&orig_nw_endpoint_create_host},
@@ -577,6 +336,70 @@ static void DyldImageAdded(const struct mach_header *header, intptr_t slide) {
         {"SecTrustEvaluate", (void *)hook_SecTrustEvaluate, (void **)&orig_SecTrustEvaluate},
     };
     RebindImage(header, slide, rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
+}
+
+#pragma mark - Safe IL2CPP Class Probe
+
+static void ProbeIL2CPP(void) {
+    void *(*fn_domain_get)(void) = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+    void *(*fn_thread_attach)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
+    void **(*fn_get_assemblies)(void *, size_t *) = dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+    void *(*fn_asm_image)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+    const char *(*fn_img_name)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
+    size_t (*fn_img_cls_count)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+    void *(*fn_img_cls)(void *, size_t) = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+    const char *(*fn_cls_name)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
+    const char *(*fn_cls_ns)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_namespace");
+
+    if (!fn_domain_get || !fn_thread_attach || !fn_get_assemblies || !fn_asm_image ||
+        !fn_img_name || !fn_img_cls_count || !fn_img_cls || !fn_cls_name || !fn_cls_ns) {
+        RFLog(@"[IL2CPP] Missing API symbols");
+        return;
+    }
+
+    void *dom = fn_domain_get();
+    if (!dom) {
+        RFLog(@"[IL2CPP] Domain not ready");
+        return;
+    }
+    fn_thread_attach(dom);
+
+    size_t asmCount = 0;
+    void **assemblies = fn_get_assemblies(dom, &asmCount);
+    RFLog(@"[IL2CPP] Assemblies: %zu", asmCount);
+
+    int hits = 0;
+    for (size_t a = 0; a < asmCount; a++) {
+        void *img = fn_asm_image(assemblies[a]);
+        if (!img) continue;
+        const char *imgName = fn_img_name(img);
+        size_t clsCount = fn_img_cls_count(img);
+
+        if (imgName && (strcasestr(imgName, "BestHTTP") || strcasestr(imgName, "RecNet") || strcasestr(imgName, "Assembly-CSharp"))) {
+            RFLog(@"[IL2CPP] Assembly: %s (%zu classes)", imgName, clsCount);
+        }
+
+        for (size_t c = 0; c < clsCount; c++) {
+            void *klass = fn_img_cls(img, c);
+            if (!klass) continue;
+            const char *name = fn_cls_name(klass);
+            const char *ns = fn_cls_ns(klass);
+            if (!name) continue;
+
+            if ((ns && (strcasestr(ns, "BestHTTP") || strcasestr(ns, "RecNet"))) ||
+                strcasestr(name, "HTTPRequest") ||
+                strcasestr(name, "HTTPManager") ||
+                strcasestr(name, "NameServer") ||
+                strcasestr(name, "CertificateVerifyer") ||
+                strcasestr(name, "TlsClient")) {
+                if (hits < 40) {
+                    RFLog(@"[IL2CPP] Class: %s.%s (in %s)", ns ? ns : "", name, imgName ? imgName : "");
+                }
+                hits++;
+            }
+        }
+    }
+    RFLog(@"[IL2CPP] Probe done (total hits=%d)", hits);
 }
 
 #pragma mark - Objective-C Method Swizzling
@@ -675,5 +498,10 @@ static void RecFlareInit(void) {
 
         _dyld_register_func_for_add_image(DyldImageAdded);
         RFLog(@"Hooks ready");
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+            ProbeIL2CPP();
+        });
     }
 }
