@@ -62,11 +62,15 @@ static void RFLog(NSString *fmt, ...) {
     }
 }
 
-#pragma mark - Domain & URL Rewriting (All rec.net / recroom.net Variations)
+#pragma mark - Domain & URL Rewriting (All rec.net / recroom.net Subdomains & Variations)
 
-// Rewrites exact "rec.net", "recroom.net", or any "<subdomains>.rec.net" / "<subdomains>.recroom.net"
-// (case-insensitive, such as ns.rec.net, API.rec.net, auth.rec.net, etc.) to "<subdomains>.recflare.net"
-// or "recflare.net".
+// Known service subdomains from RecFlare service discovery plus common aliases.
+// Any "<sub|any>.rec.net" or "<sub|any>.recroom.net" maps to "<sub|any>.recflare.net",
+// and bare "rec.net" / "recroom.net" maps to "recflare.net".
+static BOOL IsDomainChar(unsigned char c) {
+    return isalnum(c) || c == '-' || c == '.';
+}
+
 static BOOL RewriteCStringLen(const char *inStr, size_t inLen, char *outBuf, size_t outCap, size_t *outLenOut) {
     if (!inStr || !outBuf || outCap == 0) return NO;
     BOOL changed = NO;
@@ -74,17 +78,17 @@ static BOOL RewriteCStringLen(const char *inStr, size_t inLen, char *outBuf, siz
     size_t o = 0;
 
     while (i < inLen) {
-        BOOL boundaryBefore = (i == 0 || !isalnum((unsigned char)inStr[i - 1]) && inStr[i - 1] != '-' && inStr[i - 1] != '.');
+        BOOL boundaryBefore = (i == 0 || !IsDomainChar((unsigned char)inStr[i - 1]));
 
         const char *matchedBase = NULL;
         size_t matchedBaseLen = 0;
 
         if (boundaryBefore && i + 11 <= inLen && strncasecmp(inStr + i, "recroom.net", 11) == 0 &&
-            (i + 11 == inLen || !isalnum((unsigned char)inStr[i + 11]))) {
+            (i + 11 == inLen || !IsDomainChar((unsigned char)inStr[i + 11]))) {
             matchedBase = inStr + i;
             matchedBaseLen = 11;
         } else if (boundaryBefore && i + 7 <= inLen && strncasecmp(inStr + i, "rec.net", 7) == 0 &&
-                   (i + 7 == inLen || !isalnum((unsigned char)inStr[i + 7]))) {
+                   (i + 7 == inLen || !IsDomainChar((unsigned char)inStr[i + 7]))) {
             matchedBase = inStr + i;
             matchedBaseLen = 7;
         }
@@ -112,20 +116,25 @@ static NSString *RewriteStringValue(NSString *str) {
     if (!str || str.length == 0) return str;
     const char *cstr = str.UTF8String;
     if (!cstr) return str;
-    char buf[2048];
-    if (RewriteCStringLen(cstr, strlen(cstr), buf, sizeof(buf), NULL)) {
+    size_t len = strlen(cstr);
+    size_t cap = len * 2 + 32;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return str;
+
+    NSString *result = str;
+    if (RewriteCStringLen(cstr, len, buf, cap, NULL)) {
         NSString *rewritten = [NSString stringWithUTF8String:buf];
         if (rewritten && ![rewritten isEqualToString:str]) {
-            return rewritten;
+            result = rewritten;
         }
     }
-    return str;
+    free(buf);
+    return result;
 }
 
 static NSString *RewriteHost(NSString *host) {
     if (!host || host.length == 0) return host;
-    NSString *rewritten = RewriteStringValue(host);
-    return rewritten ?: host;
+    return RewriteStringValue(host) ?: host;
 }
 
 static NSURL *RewriteURL(NSURL *url) {
@@ -403,17 +412,64 @@ static void DyldImageAdded(const struct mach_header *header, intptr_t slide) {
     RebindImage(header, slide, rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
 }
 
-#pragma mark - IL2CPP Static String Field Rewriting
+#pragma mark - IL2CPP String Field Rewriting
 
 static NSString *ReadIl2CppString(void *val) {
     if (!val || (uintptr_t)val < 0x100000000ULL) return nil;
     int32_t len = *(int32_t *)((uintptr_t)val + 16);
-    if (len <= 0 || len >= 512) return nil;
+    if (len <= 0 || len >= 1024) return nil;
     const uint16_t *chars = (const uint16_t *)((uintptr_t)val + 20);
     return [[NSString alloc] initWithCharacters:chars length:(NSUInteger)len];
 }
 
-static BOOL g_didProbe2 = NO;
+static void ScanAndRewriteImageStrings(void *img,
+                                        size_t (*fn_img_cls_count)(void *),
+                                        void *(*fn_img_cls)(void *, size_t),
+                                        const char *(*fn_cls_name)(void *),
+                                        const char *(*fn_cls_ns)(void *),
+                                        void *(*fn_cls_fields)(void *, void **),
+                                        const char *(*fn_fld_name)(void *),
+                                        int (*fn_fld_flags)(void *),
+                                        void (*fn_fld_static_get)(void *, void *),
+                                        void (*fn_fld_static_set)(void *, void *),
+                                        void *(*fn_str_new)(const char *)) {
+    if (!img || !fn_img_cls_count || !fn_img_cls || !fn_cls_fields ||
+        !fn_fld_name || !fn_fld_flags || !fn_fld_static_get || !fn_fld_static_set || !fn_str_new) {
+        return;
+    }
+
+    size_t clsCount = fn_img_cls_count(img);
+    for (size_t c = 0; c < clsCount; c++) {
+        void *klass = fn_img_cls(img, c);
+        if (!klass) continue;
+
+        void *fiter = NULL;
+        void *fld = NULL;
+        while ((fld = fn_cls_fields(klass, &fiter)) != NULL) {
+            int flags = fn_fld_flags(fld);
+            // FIELD_ATTRIBUTE_STATIC = 0x0010
+            if (!(flags & 0x0010)) continue;
+
+            void *val = NULL;
+            fn_fld_static_get(fld, &val);
+            NSString *s = ReadIl2CppString(val);
+            if (!s || s.length == 0) continue;
+
+            NSString *fixed = RewriteStringValue(s);
+            if (fixed && ![fixed isEqualToString:s]) {
+                void *newIl2CppStr = fn_str_new(fixed.UTF8String);
+                if (newIl2CppStr) {
+                    fn_fld_static_set(fld, &newIl2CppStr);
+                    const char *cname = fn_cls_name ? fn_cls_name(klass) : "";
+                    const char *cns = fn_cls_ns ? fn_cls_ns(klass) : "";
+                    const char *fname = fn_fld_name(fld);
+                    RFLog(@"[IL2CPP] %s.%s.%s: \"%@\" -> \"%@\"",
+                          cns ? cns : "", cname ? cname : "", fname ? fname : "", s, fixed);
+                }
+            }
+        }
+    }
+}
 
 static void ProbeIL2CPP(void) {
     void *(*fn_domain_get)(void) = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
@@ -425,7 +481,6 @@ static void ProbeIL2CPP(void) {
     void *(*fn_img_cls)(void *, size_t) = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
     const char *(*fn_cls_name)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
     const char *(*fn_cls_ns)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_namespace");
-    void *(*fn_cls_declaring)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_declaring_type");
     void *(*fn_cls_fields)(void *, void **) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_fields");
     const char *(*fn_fld_name)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_field_get_name");
     int (*fn_fld_flags)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_field_get_flags");
@@ -451,66 +506,16 @@ static void ProbeIL2CPP(void) {
         const char *imgName = fn_img_name(img);
         if (!imgName) continue;
 
-        BOOL isRecNet = (strcmp(imgName, "RecNet.Runtime.dll") == 0);
-        BOOL isBestHTTP = (strcasestr(imgName, "BestHTTP") != NULL);
-        if (!isRecNet && !isBestHTTP) continue;
-
-        size_t clsCount = fn_img_cls_count(img);
-        for (size_t c = 0; c < clsCount; c++) {
-            void *klass = fn_img_cls(img, c);
-            if (!klass) continue;
-            const char *name = fn_cls_name(klass);
-            const char *ns = fn_cls_ns(klass);
-            if (!name) continue;
-
-            if (strcmp(name, "<ProcessNameServerResponse>d__144") == 0 && fn_cls_declaring) {
-                void *parent = fn_cls_declaring(klass);
-                if (parent) {
-                    const char *pName = fn_cls_name(parent);
-                    const char *pNs = fn_cls_ns(parent);
-                    RFLog(@"[IL2CPP] NameServer parent: %s.%s", pNs ? pNs : "", pName ? pName : "");
-                    if (fn_cls_fields && fn_fld_name && fn_fld_flags) {
-                        void *fiter = NULL;
-                        void *fld = NULL;
-                        int fc = 0;
-                        while ((fld = fn_cls_fields(parent, &fiter)) != NULL && fc < 40) {
-                            int flags = fn_fld_flags(fld);
-                            if (flags & 0x0010) {
-                                const char *fname = fn_fld_name(fld);
-                                if (fn_fld_static_get) {
-                                    void *val = NULL;
-                                    fn_fld_static_get(fld, &val);
-                                    NSString *s = ReadIl2CppString(val);
-                                    if (s && s.length > 0) {
-                                        NSString *fixed = RewriteStringValue(s);
-                                        if (![fixed isEqualToString:s] && fn_fld_static_set && fn_str_new) {
-                                            void *newIl2CppStr = fn_str_new(fixed.UTF8String);
-                                            if (newIl2CppStr) {
-                                                fn_fld_static_set(fld, &newIl2CppStr);
-                                                RFLog(@"[IL2CPP]   rewrote static %s: \"%@\" -> \"%@\"", fname, s, fixed);
-                                            }
-                                        } else {
-                                            RFLog(@"[IL2CPP]   str %s = \"%@\"", fname, s);
-                                        }
-                                    }
-                                }
-                                fc++;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (strcasestr(name, "HTTPUpdateDelegator") || strcasestr(name, "HTTPProxy")) {
-                RFLog(@"[IL2CPP] Class: %s.%s", ns ? ns : "", name);
-            }
+        if (strcasestr(imgName, "RecNet") != NULL ||
+            strcasestr(imgName, "BestHTTP") != NULL ||
+            strcasestr(imgName, "Assembly-CSharp") != NULL) {
+            ScanAndRewriteImageStrings(img, fn_img_cls_count, fn_img_cls, fn_cls_name, fn_cls_ns,
+                                       fn_cls_fields, fn_fld_name, fn_fld_flags,
+                                       fn_fld_static_get, fn_fld_static_set, fn_str_new);
         }
     }
 
-    if (!g_didProbe2) {
-        g_didProbe2 = YES;
-        RFLog(@"[IL2CPP] Probe2 done");
-    }
+    RFLog(@"[IL2CPP] String sweep complete");
 }
 
 #pragma mark - Objective-C Method Swizzling
