@@ -8,6 +8,7 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
+#import <libkern/OSCacheControl.h>
 #import <fcntl.h>
 #import <sys/stat.h>
 #import <pthread.h>
@@ -250,7 +251,7 @@ static int hook_getaddrinfo(const char *node, const char *service, const struct 
     if (node) {
         char buf[1024];
         if (RewriteCStringLen(node, strlen(node), buf, sizeof(buf), NULL)) {
-            RFLog(@"[getaddrinfo] %s -> %s", node, buf);
+            RFLog(@"[getaddrinfo] %s -> %s (svc=%s)", node, buf, service ? service : "");
             return orig_getaddrinfo(buf, service, hints, res);
         }
     }
@@ -272,7 +273,7 @@ static void *hook_nw_endpoint_create_host(const char *hostname, const char *port
     if (hostname) {
         char buf[1024];
         if (RewriteCStringLen(hostname, strlen(hostname), buf, sizeof(buf), NULL)) {
-            RFLog(@"[nw_endpoint] %s -> %s", hostname, buf);
+            RFLog(@"[nw_endpoint] %s -> %s:%s", hostname, buf, port ? port : "");
             return orig_nw_endpoint_create_host(buf, port);
         }
     }
@@ -349,7 +350,68 @@ static void DyldImageAdded(const struct mach_header *header, intptr_t slide) {
     RebindImage(header, slide, rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
 }
 
-#pragma mark - Safe IL2CPP Class Probe
+#pragma mark - IL2CPP Inspection & Safe Hook Patching
+
+// Patches an arm64 function entry with an indirect jump (LDR X16, #8; BR X16; .quad target)
+// and returns an executable trampoline that runs the original first 16 bytes then jumps back.
+static void *InstallArm64Hook(void *targetFn, void *replacementFn) {
+    if (!targetFn || !replacementFn) return NULL;
+
+    // Allocate a trampoline page with RWX or RX permissions
+    vm_address_t trampPage = 0;
+    if (vm_allocate(mach_task_self(), &trampPage, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        return NULL;
+    }
+
+    uint8_t *origBytes = (uint8_t *)targetFn;
+    uint8_t *tramp = (uint8_t *)trampPage;
+
+    // Copy first 16 bytes (4 arm64 instructions) to trampoline
+    memcpy(tramp, origBytes, 16);
+
+    // Append indirect jump back to targetFn + 16:
+    // LDR X16, [PC, #8] -> 0x58000050
+    // BR  X16           -> 0xD61F0200
+    // .quad (targetFn + 16)
+    uint32_t ldr16 = 0x58000050;
+    uint32_t br16  = 0xD61F0200;
+    uint64_t retAddr = (uint64_t)origBytes + 16;
+
+    memcpy(tramp + 16, &ldr16, 4);
+    memcpy(tramp + 20, &br16, 4);
+    memcpy(tramp + 24, &retAddr, 8);
+
+    vm_protect(mach_task_self(), trampPage, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+    sys_icache_invalidate((void *)trampPage, 32);
+
+    // Patch targetFn entry with indirect jump to replacementFn
+    vm_address_t targetPage = (vm_address_t)targetFn & ~(vm_page_size - 1);
+    if (vm_protect(mach_task_self(), targetPage, vm_page_size * 2, FALSE,
+                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+        return NULL;
+    }
+
+    uint64_t hookAddr = (uint64_t)replacementFn;
+    memcpy(origBytes, &ldr16, 4);
+    memcpy(origBytes + 4, &br16, 4);
+    memcpy(origBytes + 8, &hookAddr, 8);
+
+    vm_protect(mach_task_self(), targetPage, vm_page_size * 2, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+    sys_icache_invalidate(targetFn, 16);
+
+    return (void *)trampPage;
+}
+
+static void *(*orig_ns_move_next)(void *stateMachine, void *methodInfo) = NULL;
+static bool hook_ns_move_next(void *stateMachine, void *methodInfo) {
+    RFLog(@"[IL2CPP] <ProcessNameServerResponse>d__144.MoveNext hit (ctx=%p)", stateMachine);
+    if (orig_ns_move_next) {
+        return ((bool (*)(void *, void *))orig_ns_move_next)(stateMachine, methodInfo);
+    }
+    return false;
+}
+
+static BOOL g_didProbe2 = NO;
 
 static void ProbeIL2CPP(void) {
     void *(*fn_domain_get)(void) = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
@@ -367,6 +429,7 @@ static void ProbeIL2CPP(void) {
     int (*fn_fld_flags)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_field_get_flags");
     void *(*fn_cls_methods)(void *, void **) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_methods");
     const char *(*fn_mth_name)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
+    void *(*fn_mth_ptr)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_method_get_pointer");
 
     if (!fn_domain_get || !fn_thread_attach || !fn_get_assemblies || !fn_asm_image ||
         !fn_img_name || !fn_img_cls_count || !fn_img_cls || !fn_cls_name || !fn_cls_ns) {
@@ -384,7 +447,11 @@ static void ProbeIL2CPP(void) {
         void *img = fn_asm_image(assemblies[a]);
         if (!img) continue;
         const char *imgName = fn_img_name(img);
-        if (!imgName || strcmp(imgName, "RecNet.Runtime.dll") != 0) continue;
+        if (!imgName) continue;
+
+        BOOL isRecNet = (strcmp(imgName, "RecNet.Runtime.dll") == 0);
+        BOOL isBestHTTP = (strcasestr(imgName, "BestHTTP") != NULL);
+        if (!isRecNet && !isBestHTTP) continue;
 
         size_t clsCount = fn_img_cls_count(img);
         for (size_t c = 0; c < clsCount; c++) {
@@ -394,21 +461,41 @@ static void ProbeIL2CPP(void) {
             const char *ns = fn_cls_ns(klass);
             if (!name) continue;
 
-            if (strcmp(name, "<ProcessNameServerResponse>d__144") == 0 && fn_cls_declaring) {
-                void *parent = fn_cls_declaring(klass);
-                if (parent) {
-                    const char *pName = fn_cls_name(parent);
-                    const char *pNs = fn_cls_ns(parent);
-                    RFLog(@"[IL2CPP] NameServer parent: %s.%s", pNs ? pNs : "", pName ? pName : "");
-                    if (fn_cls_fields && fn_fld_name && fn_fld_flags) {
-                        void *fiter = NULL;
-                        void *fld = NULL;
-                        int fc = 0;
-                        while ((fld = fn_cls_fields(parent, &fiter)) != NULL && fc < 30) {
-                            int flags = fn_fld_flags(fld);
-                            if (flags & 0x0010) {
-                                RFLog(@"[IL2CPP]   parent static field: %s (flags=0x%x)", fn_fld_name(fld), flags);
-                                fc++;
+            if (strcmp(name, "<ProcessNameServerResponse>d__144") == 0) {
+                if (fn_cls_methods && fn_mth_name && fn_mth_ptr && !orig_ns_move_next) {
+                    void *miter = NULL;
+                    void *mth = NULL;
+                    while ((mth = fn_cls_methods(klass, &miter)) != NULL) {
+                        const char *mname = fn_mth_name(mth);
+                        if (mname && strcmp(mname, "MoveNext") == 0) {
+                            void *ptr = fn_mth_ptr(mth);
+                            if (ptr) {
+                                void *tramp = InstallArm64Hook(ptr, (void *)hook_ns_move_next);
+                                if (tramp) {
+                                    orig_ns_move_next = tramp;
+                                    RFLog(@"[IL2CPP] Hooked MoveNext at %p (tramp=%p)", ptr, tramp);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (fn_cls_declaring) {
+                    void *parent = fn_cls_declaring(klass);
+                    if (parent) {
+                        const char *pName = fn_cls_name(parent);
+                        const char *pNs = fn_cls_ns(parent);
+                        RFLog(@"[IL2CPP] NameServer parent: %s.%s", pNs ? pNs : "", pName ? pName : "");
+                        if (fn_cls_fields && fn_fld_name && fn_fld_flags) {
+                            void *fiter = NULL;
+                            void *fld = NULL;
+                            int fc = 0;
+                            while ((fld = fn_cls_fields(parent, &fiter)) != NULL && fc < 30) {
+                                int flags = fn_fld_flags(fld);
+                                if (flags & 0x0010) {
+                                    RFLog(@"[IL2CPP]   parent static field: %s (flags=0x%x)", fn_fld_name(fld), flags);
+                                    fc++;
+                                }
                             }
                         }
                     }
@@ -417,17 +504,21 @@ static void ProbeIL2CPP(void) {
 
             if (strcasestr(name, "HTTPUpdateDelegator") || strcasestr(name, "HTTPProxy")) {
                 RFLog(@"[IL2CPP] Class: %s.%s", ns ? ns : "", name);
-                if (fn_cls_methods && fn_mth_name) {
+                if (fn_cls_methods && fn_mth_name && fn_mth_ptr) {
                     void *miter = NULL;
                     void *mth = NULL;
                     while ((mth = fn_cls_methods(klass, &miter)) != NULL) {
-                        RFLog(@"[IL2CPP]   method: %s (ptr=%p)", fn_mth_name(mth), *(void **)mth);
+                        RFLog(@"[IL2CPP]   method: %s (ptr=%p)", fn_mth_name(mth), fn_mth_ptr(mth));
                     }
                 }
             }
         }
     }
-    RFLog(@"[IL2CPP] Probe2 done");
+
+    if (!g_didProbe2) {
+        g_didProbe2 = YES;
+        RFLog(@"[IL2CPP] Probe2 done");
+    }
 }
 
 #pragma mark - Objective-C Method Swizzling
