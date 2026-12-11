@@ -46,7 +46,7 @@ static NSString *RewriteHostString(NSString *host) {
 }
 
 static char *RewriteCStringHost(const char *host) {
-    if (!host || host[0] == '\0') {
+    if (!host || host[0] == 0) {
         return NULL;
     }
     @autoreleasepool {
@@ -362,5 +362,132 @@ static void perform_rebinding_with_section(const struct section_64 *section,
         }
         uint32_t strtab_offset = symtab[symtab_index].n_un.n_strx;
         char *symbol_name = strtab + strtab_offset;
-        if (symbol_name[0] == '\0' || symbol_name[1] == '\0') {
+        if (symbol_name[0] == 0 || symbol_name[1] == 0) {
             continue;
+        }
+        for (size_t j = 0; j < count; j++) {
+            if (rebindings[j].replacement && strcmp(&symbol_name[1], rebindings[j].name) == 0) {
+                indirect_symbol_bindings[i] = rebindings[j].replacement;
+                break;
+            }
+        }
+    }
+}
+
+static void rebind_symbols_for_image(const struct mach_header *header, intptr_t slide) {
+    if (!header || header->magic != MH_MAGIC_64) return;
+    Dl_info info;
+    if (dladdr(header, &info) == 0) return;
+
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)header;
+    struct symtab_command *symtab_cmd = NULL;
+    struct dysymtab_command *dysymtab_cmd = NULL;
+    struct segment_command_64 *linkedit_segment = NULL;
+
+    uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, SEG_LINKEDIT) == 0) linkedit_segment = seg;
+        } else if (lc->cmd == LC_SYMTAB) {
+            symtab_cmd = (struct symtab_command *)lc;
+        } else if (lc->cmd == LC_DYSYMTAB) {
+            dysymtab_cmd = (struct dysymtab_command *)lc;
+        }
+        cur += lc->cmdsize;
+    }
+
+    if (!symtab_cmd || !dysymtab_cmd || !linkedit_segment || dysymtab_cmd->nindirectsyms == 0) return;
+
+    uintptr_t linkedit_base = (uintptr_t)slide + linkedit_segment->vmaddr - linkedit_segment->fileoff;
+    struct nlist_64 *symtab = (struct nlist_64 *)(linkedit_base + symtab_cmd->symoff);
+    char *strtab = (char *)(linkedit_base + symtab_cmd->stroff);
+    uint32_t *indirect_symtab = (uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
+
+    RFRebinding rebindings[] = {
+        { "getaddrinfo", orig_getaddrinfo ? (void *)hooked_getaddrinfo : NULL },
+        { "gethostbyname", orig_gethostbyname ? (void *)hooked_gethostbyname : NULL },
+        { "nw_endpoint_create_host", orig_nw_endpoint_create_host ? (void *)hooked_nw_endpoint_create_host : NULL },
+        { "CFHostCreateWithName", orig_CFHostCreateWithName ? (void *)hooked_CFHostCreateWithName : NULL },
+        { "CFURLCreateWithString", orig_CFURLCreateWithString ? (void *)hooked_CFURLCreateWithString : NULL },
+        { "SSLSetPeerDomainName", orig_SSLSetPeerDomainName ? (void *)hooked_SSLSetPeerDomainName : NULL },
+        { "SecTrustEvaluateWithError", orig_SecTrustEvaluateWithError ? (void *)hooked_SecTrustEvaluateWithError : NULL },
+        { "SecTrustEvaluate", orig_SecTrustEvaluate ? (void *)hooked_SecTrustEvaluate : NULL }
+    };
+
+    cur = (uintptr_t)header + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, SEG_DATA) != 0 && strcmp(seg->segname, "__DATA_CONST") != 0) {
+                cur += lc->cmdsize;
+                continue;
+            }
+            for (uint32_t j = 0; j < seg->nsects; j++) {
+                struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64) + j * sizeof(struct section_64));
+                uint32_t type = sect->flags & SECTION_TYPE;
+                if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) {
+                    perform_rebinding_with_section(sect, slide, symtab, strtab, indirect_symtab, rebindings, 8);
+                }
+            }
+        }
+        cur += lc->cmdsize;
+    }
+}
+
+__attribute__((constructor))
+static void RecFlareInit(void) {
+    @autoreleasepool {
+        sHookedDelegateClasses = [NSMutableSet new];
+
+        SwizzleClassMethod([NSURL class], @selector(URLWithString:), @selector(rf_URLWithString:));
+        SwizzleClassMethod([NSURL class], @selector(URLWithString:relativeToURL:), @selector(rf_URLWithString:relativeToURL:));
+        SwizzleInstanceMethod([NSURL class], @selector(initWithString:), @selector(rf_initWithString:));
+        SwizzleInstanceMethod([NSURL class], @selector(initWithString:relativeToURL:), @selector(rf_initWithString:relativeToURL:));
+
+        Class compCls = [[NSURLComponents new] class];
+        SwizzleClassMethod([NSURLComponents class], @selector(componentsWithString:), @selector(rf_componentsWithString:));
+        SwizzleClassMethod([NSURLComponents class], @selector(componentsWithURL:resolvingAgainstBaseURL:), @selector(rf_componentsWithURL:resolvingAgainstBaseURL:));
+        SwizzleInstanceMethod([NSURLComponents class], @selector(initWithString:), @selector(rf_initWithString:));
+        SwizzleInstanceMethod(compCls, @selector(setHost:), @selector(rf_setHost:));
+        if (compCls != [NSURLComponents class]) {
+            SwizzleInstanceMethod([NSURLComponents class], @selector(setHost:), @selector(rf_setHost:));
+        }
+
+        SwizzleClassMethod([NSURLRequest class], @selector(requestWithURL:), @selector(rf_requestWithURL:));
+        SwizzleClassMethod([NSURLRequest class], @selector(requestWithURL:cachePolicy:timeoutInterval:), @selector(rf_requestWithURL:cachePolicy:timeoutInterval:));
+        SwizzleInstanceMethod([NSURLRequest class], @selector(initWithURL:), @selector(rf_initWithURL:));
+        SwizzleInstanceMethod([NSURLRequest class], @selector(initWithURL:cachePolicy:timeoutInterval:), @selector(rf_initWithURL:cachePolicy:timeoutInterval:));
+        SwizzleInstanceMethod([NSMutableURLRequest class], @selector(setURL:), @selector(rf_setURL:));
+
+        SwizzleClassMethod([NSURLSession class], @selector(sessionWithConfiguration:delegate:delegateQueue:), @selector(rf_sessionWithConfiguration:delegate:delegateQueue:));
+        Class sessCls = [[NSURLSession sharedSession] class];
+        SwizzleInstanceMethod(sessCls, @selector(dataTaskWithURL:), @selector(rf_dataTaskWithURL:));
+        SwizzleInstanceMethod(sessCls, @selector(dataTaskWithURL:completionHandler:), @selector(rf_dataTaskWithURL:completionHandler:));
+        SwizzleInstanceMethod(sessCls, @selector(dataTaskWithRequest:), @selector(rf_dataTaskWithRequest:));
+        SwizzleInstanceMethod(sessCls, @selector(dataTaskWithRequest:completionHandler:), @selector(rf_dataTaskWithRequest:completionHandler:));
+        SwizzleInstanceMethod(sessCls, @selector(downloadTaskWithURL:), @selector(rf_downloadTaskWithURL:));
+        SwizzleInstanceMethod(sessCls, @selector(downloadTaskWithURL:completionHandler:), @selector(rf_downloadTaskWithURL:completionHandler:));
+        SwizzleInstanceMethod(sessCls, @selector(downloadTaskWithRequest:), @selector(rf_downloadTaskWithRequest:));
+        SwizzleInstanceMethod(sessCls, @selector(downloadTaskWithRequest:completionHandler:), @selector(rf_downloadTaskWithRequest:completionHandler:));
+        SwizzleInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:), @selector(rf_uploadTaskWithRequest:fromData:));
+        SwizzleInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:completionHandler:), @selector(rf_uploadTaskWithRequest:fromData:completionHandler:));
+        SwizzleInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromFile:), @selector(rf_uploadTaskWithRequest:fromFile:));
+        SwizzleInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromFile:completionHandler:), @selector(rf_uploadTaskWithRequest:fromFile:completionHandler:));
+        SwizzleInstanceMethod(sessCls, @selector(uploadTaskWithStreamedRequest:), @selector(rf_uploadTaskWithStreamedRequest:));
+        SwizzleInstanceMethod(sessCls, @selector(webSocketTaskWithURL:), @selector(rf_webSocketTaskWithURL:));
+        SwizzleInstanceMethod(sessCls, @selector(webSocketTaskWithURL:protocols:), @selector(rf_webSocketTaskWithURL:protocols:));
+
+        orig_getaddrinfo = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))dlsym(RTLD_DEFAULT, "getaddrinfo");
+        orig_gethostbyname = (struct hostent *(*)(const char *))dlsym(RTLD_DEFAULT, "gethostbyname");
+        orig_nw_endpoint_create_host = (void *(*)(const char *, const char *))dlsym(RTLD_DEFAULT, "nw_endpoint_create_host");
+        orig_CFHostCreateWithName = (void *(*)(CFAllocatorRef, CFStringRef))dlsym(RTLD_DEFAULT, "CFHostCreateWithName");
+        orig_CFURLCreateWithString = (CFURLRef (*)(CFAllocatorRef, CFStringRef, CFURLRef))dlsym(RTLD_DEFAULT, "CFURLCreateWithString");
+        orig_SSLSetPeerDomainName = (OSStatus (*)(void *, const char *, size_t))dlsym(RTLD_DEFAULT, "SSLSetPeerDomainName");
+        orig_SecTrustEvaluateWithError = (bool (*)(SecTrustRef, CFErrorRef *))dlsym(RTLD_DEFAULT, "SecTrustEvaluateWithError");
+        orig_SecTrustEvaluate = (OSStatus (*)(SecTrustRef, SecTrustResultType *))dlsym(RTLD_DEFAULT, "SecTrustEvaluate");
+        _dyld_register_func_for_add_image(rebind_symbols_for_image);
+    }
+}
