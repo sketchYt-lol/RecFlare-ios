@@ -10,6 +10,34 @@
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 
+#pragma mark - Debug Logger
+
+static NSString *LogFilePath(void) {
+    static NSString *path = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        path = [docs stringByAppendingPathComponent:@"recflare_debug.log"];
+    });
+    return path;
+}
+
+static void RFLog(NSString *msg) {
+    if (!msg) return;
+    @synchronized (LogFilePath()) {
+        NSString *line = [msg stringByAppendingString:@"\n"];
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:LogFilePath()];
+        if (fh) {
+            [fh seekToEndOfFile];
+            [fh writeData:data];
+            [fh closeFile];
+        } else {
+            [data writeToFile:LogFilePath() atomically:YES];
+        }
+    }
+}
+
 #pragma mark - Host & URL Rewriting Helpers
 
 static NSString *RewriteHostString(NSString *host) {
@@ -45,13 +73,22 @@ static NSString *RewriteHostString(NSString *host) {
     return nil;
 }
 
-static char *RewriteCStringHost(const char *host) {
+static void MaybeLogHost(NSString *source, NSString *host, NSString *rewritten) {
+    if (!host) return;
+    NSString *lower = [host lowercaseString];
+    if (rewritten || [lower containsString:@"rec"] || [lower containsString:@"photon"] || [lower containsString:@"tachyon"]) {
+        RFLog([NSString stringWithFormat:@"[%@] %@ -> %@", source, host, rewritten ?: @"(unchanged)"]);
+    }
+}
+
+static char *RewriteCStringHost(const char *source, const char *host) {
     if (!host || host[0] == 0) {
         return NULL;
     }
     @autoreleasepool {
         NSString *nsHost = [NSString stringWithUTF8String:host];
         NSString *rewritten = RewriteHostString(nsHost);
+        MaybeLogHost([NSString stringWithUTF8String:source], nsHost, rewritten);
         if (rewritten) {
             return strdup([rewritten UTF8String]);
         }
@@ -59,11 +96,12 @@ static char *RewriteCStringHost(const char *host) {
     return NULL;
 }
 
-static NSURL *RewriteURL(NSURL *url) {
+static NSURL *RewriteURL(NSString *source, NSURL *url) {
     if (!url) {
         return nil;
     }
     NSString *newHost = RewriteHostString(url.host);
+    MaybeLogHost(source, url.host, newHost);
     if (!newHost) {
         return url;
     }
@@ -75,7 +113,7 @@ static NSURL *RewriteURL(NSURL *url) {
     return components.URL ?: url;
 }
 
-static NSString *RewriteURLString(NSString *urlString) {
+static NSString *RewriteURLString(NSString *source, NSString *urlString) {
     if (!urlString || urlString.length == 0) {
         return urlString;
     }
@@ -86,6 +124,7 @@ static NSString *RewriteURLString(NSString *urlString) {
     NSURLComponents *components = [NSURLComponents componentsWithString:urlString];
     if (components && components.host) {
         NSString *newHost = RewriteHostString(components.host);
+        MaybeLogHost(source, components.host, newHost);
         if (newHost) {
             components.host = newHost;
             return components.string ?: urlString;
@@ -94,11 +133,11 @@ static NSString *RewriteURLString(NSString *urlString) {
     return urlString;
 }
 
-static NSURLRequest *RewriteRequest(NSURLRequest *request) {
+static NSURLRequest *RewriteRequest(NSString *source, NSURLRequest *request) {
     if (!request || !request.URL) {
         return request;
     }
-    NSURL *rewrittenURL = RewriteURL(request.URL);
+    NSURL *rewrittenURL = RewriteURL(source, request.URL);
     if (rewrittenURL == request.URL || [rewrittenURL isEqual:request.URL]) {
         return request;
     }
@@ -142,6 +181,7 @@ static void HookSessionDelegateClass(Class delegateCls) {
         SEL challengeSel = @selector(URLSession:didReceiveChallenge:completionHandler:);
         Method origMethod = class_getInstanceMethod(delegateCls, challengeSel);
         if (origMethod) {
+            RFLog([NSString stringWithFormat:@"[SSL] Hooked delegate %@", clsName]);
             IMP newImp = imp_implementationWithBlock(^(id selfObj, NSURLSession *session, NSURLAuthenticationChallenge *challenge, void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
                 if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
                     challenge.protectionSpace.serverTrust != NULL) {
@@ -160,53 +200,54 @@ static void HookSessionDelegateClass(Class delegateCls) {
 
 @implementation NSURL (RecFlareRedirect)
 + (instancetype)rf_URLWithString:(NSString *)URLString {
-    return [self rf_URLWithString:RewriteURLString(URLString)];
+    return [self rf_URLWithString:RewriteURLString(@"NSURL+", URLString)];
 }
 + (instancetype)rf_URLWithString:(NSString *)URLString relativeToURL:(NSURL *)baseURL {
-    return [self rf_URLWithString:RewriteURLString(URLString) relativeToURL:RewriteURL(baseURL)];
+    return [self rf_URLWithString:RewriteURLString(@"NSURL+rel", URLString) relativeToURL:RewriteURL(@"NSURL+base", baseURL)];
 }
 - (instancetype)rf_initWithString:(NSString *)URLString {
-    return [self rf_initWithString:RewriteURLString(URLString)];
+    return [self rf_initWithString:RewriteURLString(@"NSURL-", URLString)];
 }
 - (instancetype)rf_initWithString:(NSString *)URLString relativeToURL:(NSURL *)baseURL {
-    return [self rf_initWithString:RewriteURLString(URLString) relativeToURL:RewriteURL(baseURL)];
+    return [self rf_initWithString:RewriteURLString(@"NSURL-rel", URLString) relativeToURL:RewriteURL(@"NSURL-base", baseURL)];
 }
 @end
 
 @implementation NSURLComponents (RecFlareRedirect)
 + (instancetype)rf_componentsWithString:(NSString *)URLString {
-    return [self rf_componentsWithString:RewriteURLString(URLString)];
+    return [self rf_componentsWithString:RewriteURLString(@"NSURLComponents+", URLString)];
 }
 + (instancetype)rf_componentsWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve {
-    return [self rf_componentsWithURL:RewriteURL(url) resolvingAgainstBaseURL:resolve];
+    return [self rf_componentsWithURL:RewriteURL(@"NSURLComponents+url", url) resolvingAgainstBaseURL:resolve];
 }
 - (instancetype)rf_initWithString:(NSString *)URLString {
-    return [self rf_initWithString:RewriteURLString(URLString)];
+    return [self rf_initWithString:RewriteURLString(@"NSURLComponents-", URLString)];
 }
 - (void)rf_setHost:(NSString *)host {
     NSString *newHost = RewriteHostString(host);
+    MaybeLogHost(@"NSURLComponents.setHost", host, newHost);
     [self rf_setHost:(newHost ?: host)];
 }
 @end
 
 @implementation NSURLRequest (RecFlareRedirect)
 + (instancetype)rf_requestWithURL:(NSURL *)URL {
-    return [self rf_requestWithURL:RewriteURL(URL)];
+    return [self rf_requestWithURL:RewriteURL(@"NSURLRequest+", URL)];
 }
 + (instancetype)rf_requestWithURL:(NSURL *)URL cachePolicy:(NSURLRequestCachePolicy)cachePolicy timeoutInterval:(NSTimeInterval)timeoutInterval {
-    return [self rf_requestWithURL:RewriteURL(URL) cachePolicy:cachePolicy timeoutInterval:timeoutInterval];
+    return [self rf_requestWithURL:RewriteURL(@"NSURLRequest+p", URL) cachePolicy:cachePolicy timeoutInterval:timeoutInterval];
 }
 - (instancetype)rf_initWithURL:(NSURL *)URL {
-    return [self rf_initWithURL:RewriteURL(URL)];
+    return [self rf_initWithURL:RewriteURL(@"NSURLRequest-", URL)];
 }
 - (instancetype)rf_initWithURL:(NSURL *)URL cachePolicy:(NSURLRequestCachePolicy)cachePolicy timeoutInterval:(NSTimeInterval)timeoutInterval {
-    return [self rf_initWithURL:RewriteURL(URL) cachePolicy:cachePolicy timeoutInterval:timeoutInterval];
+    return [self rf_initWithURL:RewriteURL(@"NSURLRequest-p", URL) cachePolicy:cachePolicy timeoutInterval:timeoutInterval];
 }
 @end
 
 @implementation NSMutableURLRequest (RecFlareRedirect)
 - (void)rf_setURL:(NSURL *)URL {
-    [self rf_setURL:RewriteURL(URL)];
+    [self rf_setURL:RewriteURL(@"NSMutableURLRequest.setURL", URL)];
 }
 @end
 
@@ -218,49 +259,49 @@ static void HookSessionDelegateClass(Class delegateCls) {
     return [self rf_sessionWithConfiguration:configuration delegate:delegate delegateQueue:queue];
 }
 - (NSURLSessionDataTask *)rf_dataTaskWithURL:(NSURL *)url {
-    return [self rf_dataTaskWithURL:RewriteURL(url)];
+    return [self rf_dataTaskWithURL:RewriteURL(@"NSURLSession.dataURL", url)];
 }
 - (NSURLSessionDataTask *)rf_dataTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_dataTaskWithURL:RewriteURL(url) completionHandler:completionHandler];
+    return [self rf_dataTaskWithURL:RewriteURL(@"NSURLSession.dataURLh", url) completionHandler:completionHandler];
 }
 - (NSURLSessionDataTask *)rf_dataTaskWithRequest:(NSURLRequest *)request {
-    return [self rf_dataTaskWithRequest:RewriteRequest(request)];
+    return [self rf_dataTaskWithRequest:RewriteRequest(@"NSURLSession.dataReq", request)];
 }
 - (NSURLSessionDataTask *)rf_dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_dataTaskWithRequest:RewriteRequest(request) completionHandler:completionHandler];
+    return [self rf_dataTaskWithRequest:RewriteRequest(@"NSURLSession.dataReqh", request) completionHandler:completionHandler];
 }
 - (NSURLSessionDownloadTask *)rf_downloadTaskWithURL:(NSURL *)url {
-    return [self rf_downloadTaskWithURL:RewriteURL(url)];
+    return [self rf_downloadTaskWithURL:RewriteURL(@"NSURLSession.dlURL", url)];
 }
 - (NSURLSessionDownloadTask *)rf_downloadTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_downloadTaskWithURL:RewriteURL(url) completionHandler:completionHandler];
+    return [self rf_downloadTaskWithURL:RewriteURL(@"NSURLSession.dlURLh", url) completionHandler:completionHandler];
 }
 - (NSURLSessionDownloadTask *)rf_downloadTaskWithRequest:(NSURLRequest *)request {
-    return [self rf_downloadTaskWithRequest:RewriteRequest(request)];
+    return [self rf_downloadTaskWithRequest:RewriteRequest(@"NSURLSession.dlReq", request)];
 }
 - (NSURLSessionDownloadTask *)rf_downloadTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_downloadTaskWithRequest:RewriteRequest(request) completionHandler:completionHandler];
+    return [self rf_downloadTaskWithRequest:RewriteRequest(@"NSURLSession.dlReqh", request) completionHandler:completionHandler];
 }
 - (NSURLSessionUploadTask *)rf_uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData {
-    return [self rf_uploadTaskWithRequest:RewriteRequest(request) fromData:bodyData];
+    return [self rf_uploadTaskWithRequest:RewriteRequest(@"NSURLSession.upData", request) fromData:bodyData];
 }
 - (NSURLSessionUploadTask *)rf_uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_uploadTaskWithRequest:RewriteRequest(request) fromData:bodyData completionHandler:completionHandler];
+    return [self rf_uploadTaskWithRequest:RewriteRequest(@"NSURLSession.upDatah", request) fromData:bodyData completionHandler:completionHandler];
 }
 - (NSURLSessionUploadTask *)rf_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL {
-    return [self rf_uploadTaskWithRequest:RewriteRequest(request) fromFile:fileURL];
+    return [self rf_uploadTaskWithRequest:RewriteRequest(@"NSURLSession.upFile", request) fromFile:fileURL];
 }
 - (NSURLSessionUploadTask *)rf_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_uploadTaskWithRequest:RewriteRequest(request) fromFile:fileURL completionHandler:completionHandler];
+    return [self rf_uploadTaskWithRequest:RewriteRequest(@"NSURLSession.upFileh", request) fromFile:fileURL completionHandler:completionHandler];
 }
 - (NSURLSessionUploadTask *)rf_uploadTaskWithStreamedRequest:(NSURLRequest *)request {
-    return [self rf_uploadTaskWithStreamedRequest:RewriteRequest(request)];
+    return [self rf_uploadTaskWithStreamedRequest:RewriteRequest(@"NSURLSession.upStream", request)];
 }
 - (NSURLSessionWebSocketTask *)rf_webSocketTaskWithURL:(NSURL *)url {
-    return [self rf_webSocketTaskWithURL:RewriteURL(url)];
+    return [self rf_webSocketTaskWithURL:RewriteURL(@"NSURLSession.ws", url)];
 }
 - (NSURLSessionWebSocketTask *)rf_webSocketTaskWithURL:(NSURL *)url protocols:(NSArray<NSString *> *)protocols {
-    return [self rf_webSocketTaskWithURL:RewriteURL(url) protocols:protocols];
+    return [self rf_webSocketTaskWithURL:RewriteURL(@"NSURLSession.wsp", url) protocols:protocols];
 }
 @end
 
@@ -276,21 +317,21 @@ static bool (*orig_SecTrustEvaluateWithError)(SecTrustRef trust, CFErrorRef *err
 static OSStatus (*orig_SecTrustEvaluate)(SecTrustRef trust, SecTrustResultType *result);
 
 static int hooked_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
-    char *rewritten = RewriteCStringHost(node);
+    char *rewritten = RewriteCStringHost("getaddrinfo", node);
     int ret = orig_getaddrinfo(rewritten ? rewritten : node, service, hints, res);
     if (rewritten) free(rewritten);
     return ret;
 }
 
 static struct hostent *hooked_gethostbyname(const char *name) {
-    char *rewritten = RewriteCStringHost(name);
+    char *rewritten = RewriteCStringHost("gethostbyname", name);
     struct hostent *ret = orig_gethostbyname(rewritten ? rewritten : name);
     if (rewritten) free(rewritten);
     return ret;
 }
 
 static void *hooked_nw_endpoint_create_host(const char *hostname, const char *port) {
-    char *rewritten = RewriteCStringHost(hostname);
+    char *rewritten = RewriteCStringHost("nw_endpoint", hostname);
     void *ret = orig_nw_endpoint_create_host(rewritten ? rewritten : hostname, port);
     if (rewritten) free(rewritten);
     return ret;
@@ -300,6 +341,7 @@ static void *hooked_CFHostCreateWithName(CFAllocatorRef allocator, CFStringRef h
     @autoreleasepool {
         NSString *nsHost = (__bridge NSString *)hostname;
         NSString *rewritten = RewriteHostString(nsHost);
+        MaybeLogHost(@"CFHost", nsHost, rewritten);
         return orig_CFHostCreateWithName(allocator, (__bridge CFStringRef)(rewritten ?: nsHost));
     }
 }
@@ -307,8 +349,8 @@ static void *hooked_CFHostCreateWithName(CFAllocatorRef allocator, CFStringRef h
 static CFURLRef hooked_CFURLCreateWithString(CFAllocatorRef allocator, CFStringRef URLString, CFURLRef baseURL) {
     @autoreleasepool {
         NSString *nsURL = (__bridge NSString *)URLString;
-        NSString *rewritten = RewriteURLString(nsURL);
-        NSURL *rewrittenBase = RewriteURL((__bridge NSURL *)baseURL);
+        NSString *rewritten = RewriteURLString(@"CFURL", nsURL);
+        NSURL *rewrittenBase = RewriteURL(@"CFURL.base", (__bridge NSURL *)baseURL);
         return orig_CFURLCreateWithString(allocator,
                                           (__bridge CFStringRef)rewritten,
                                           (__bridge CFURLRef)rewrittenBase);
@@ -320,6 +362,7 @@ static OSStatus hooked_SSLSetPeerDomainName(void *context, const char *peerName,
         @autoreleasepool {
             NSString *nsHost = [[NSString alloc] initWithBytes:peerName length:peerNameLen encoding:NSUTF8StringEncoding];
             NSString *rewritten = RewriteHostString(nsHost);
+            MaybeLogHost(@"SSLSetPeerDomainName", nsHost, rewritten);
             if (rewritten) {
                 const char *cHost = [rewritten UTF8String];
                 return orig_SSLSetPeerDomainName(context, cHost, strlen(cHost));
@@ -440,6 +483,9 @@ static void rebind_symbols_for_image(const struct mach_header *header, intptr_t 
 __attribute__((constructor))
 static void RecFlareInit(void) {
     @autoreleasepool {
+        [[NSFileManager defaultManager] removeItemAtPath:LogFilePath() error:nil];
+        RFLog(@"[RecFlare] Plugin loaded");
+
         sHookedDelegateClasses = [NSMutableSet new];
 
         SwizzleClassMethod([NSURL class], @selector(URLWithString:), @selector(rf_URLWithString:));
