@@ -4,6 +4,7 @@
 #import <dlfcn.h>
 #import <netdb.h>
 #import <arpa/inet.h>
+#import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -133,7 +134,8 @@ static void RebindSection(struct RFRebinding *rebindings,
                           intptr_t slide,
                           struct nlist_64 *symtab,
                           char *strtab,
-                          uint32_t *indirect_symtab) {
+                          uint32_t *indirect_symtab,
+                          BOOL isDataConst) {
     uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
     void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
 
@@ -152,6 +154,14 @@ static void RebindSection(struct RFRebinding *rebindings,
 
         for (size_t j = 0; j < rebindings_count; j++) {
             if (strcmp(&symbol_name[1], rebindings[j].name) == 0) {
+                if (isDataConst) {
+                    vm_address_t page = (vm_address_t)(&indirect_symbol_bindings[i]) & ~(vm_page_size - 1);
+                    kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                    if (kr != KERN_SUCCESS) {
+                        break;
+                    }
+                }
                 if (rebindings[j].replaced != NULL && *rebindings[j].replaced == NULL) {
                     *rebindings[j].replaced = indirect_symbol_bindings[i];
                 }
@@ -198,16 +208,16 @@ static void RebindImage(const struct mach_header *header,
     for (uint32_t i = 0; i < header->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
         cur_seg_cmd = (struct segment_command_64 *)cur;
         if (cur_seg_cmd->cmd == LC_SEGMENT_64) {
-            if (strcmp(cur_seg_cmd->segname, SEG_DATA) != 0 &&
-                strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0 &&
-                strcmp(cur_seg_cmd->segname, "__AUTH_CONST") != 0) {
+            BOOL isData = (strcmp(cur_seg_cmd->segname, SEG_DATA) == 0);
+            BOOL isDataConst = (strcmp(cur_seg_cmd->segname, "__DATA_CONST") == 0);
+            if (!isData && !isDataConst) {
                 continue;
             }
             for (uint32_t j = 0; j < cur_seg_cmd->nsects; j++) {
                 struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64)) + j;
                 uint32_t type = sect->flags & SECTION_TYPE;
                 if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) {
-                    RebindSection(rebindings, count, sect, slide, symtab, strtab, indirect_symtab);
+                    RebindSection(rebindings, count, sect, slide, symtab, strtab, indirect_symtab, isDataConst);
                 }
             }
         }
@@ -543,6 +553,15 @@ static OSStatus hook_SecTrustEvaluate(SecTrustRef trust, SecTrustResultType *res
 }
 
 static void DyldImageAdded(const struct mach_header *header, intptr_t slide) {
+    Dl_info info;
+    if (dladdr((const void *)header, &info) && info.dli_fname) {
+        if (strncmp(info.dli_fname, "/System/Library/", 16) == 0 ||
+            strncmp(info.dli_fname, "/usr/lib/", 9) == 0 ||
+            strstr(info.dli_fname, "RecFlare") != NULL) {
+            return;
+        }
+    }
+
     struct RFRebinding rebindings[] = {
         {"open", (void *)hook_open, (void **)&orig_open},
         {"openat", (void *)hook_openat, (void **)&orig_openat},
@@ -636,6 +655,7 @@ static id hook_NSURLSession_dataTaskWithURL_comp(id self, SEL _cmd, NSURL *url, 
 __attribute__((constructor))
 static void RecFlareInit(void) {
     @autoreleasepool {
+        RFLog(@"--- New Launch ---");
         RFLog(@"Plugin loaded");
 
         SwizzleInstanceMethod([NSURL class], @selector(initWithString:relativeToURL:),
