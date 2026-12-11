@@ -1,0 +1,33 @@
+name: Build RecFlareRedirect Tweak
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Theos and iOS SDK
+        run: |
+          git clone --recursive https://github.com/theos/theos.git ~/theos
+          curl -sL https://github.com/theos/sdks/archive/master.tar.gz | tar -xz -C ~/theos/sdks --strip-components=1
+
+      - name: Build tweak (.dylib and .deb)
+        env:
+          THEOS: ${{ env.HOME }}/theos
+        run: |
+          make package FINALPACKAGE=1
+          mkdir -p build_out
+          cp .theos/obj/RecFlareRedirect.dylib build_out/
+          cp packages/*.deb build_out/
+
+      - name: Upload compiled tweak artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RecFlareRedirect-iOS
+          path: build_out/
