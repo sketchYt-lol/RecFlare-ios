@@ -24,6 +24,7 @@ jobs:
           make FINALPACKAGE=1
           mkdir -p build_out
           find .theos/obj -name "RecFlareRedirect.dylib" -exec cp {} build_out/RecFlare-iOS.dylib \;
+          codesign --remove-signature build_out/RecFlare-iOS.dylib
 
       - name: Upload compiled tweak
         uses: actions/upload-artifact@v6
