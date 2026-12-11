@@ -6,6 +6,7 @@
 #import <stdlib.h>
 #import <dlfcn.h>
 #import <stdint.h>
+#import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -74,7 +75,7 @@ static NSString *RewriteHostString(NSString *host) {
 }
 
 static void MaybeLogHost(NSString *source, NSString *host, NSString *rewritten) {
-    if (!host) return;
+    if (!source || !host) return;
     NSString *lower = [host lowercaseString];
     if (rewritten || [lower containsString:@"rec"] || [lower containsString:@"photon"] || [lower containsString:@"tachyon"]) {
         RFLog([NSString stringWithFormat:@"[%@] %@ -> %@", source, host, rewritten ?: @"(unchanged)"]);
@@ -133,6 +134,15 @@ static NSString *RewriteURLString(NSString *source, NSString *urlString) {
     return urlString;
 }
 
+static NSString *RewriteBareOrURLString(NSString *str) {
+    if (!str || str.length == 0) return nil;
+    NSString *bare = RewriteHostString(str);
+    if (bare) return bare;
+    NSString *urlRewritten = RewriteURLString(nil, str);
+    if (urlRewritten && ![urlRewritten isEqualToString:str]) return urlRewritten;
+    return nil;
+}
+
 static NSURLRequest *RewriteRequest(NSString *source, NSURLRequest *request) {
     if (!request || !request.URL) {
         return request;
@@ -144,6 +154,103 @@ static NSURLRequest *RewriteRequest(NSString *source, NSURLRequest *request) {
     NSMutableURLRequest *mutableReq = [request mutableCopy];
     mutableReq.URL = rewrittenURL;
     return [mutableReq copy];
+}
+
+#pragma mark - IL2CPP String Literal Patcher
+
+static void *(*p_il2cpp_domain_get)(void);
+static void *(*p_il2cpp_string_new)(const char *str);
+static uint32_t (*p_il2cpp_gchandle_new)(void *obj, bool pinned);
+
+static void ScanAndPatchUnityData(void) {
+    if (!p_il2cpp_domain_get || !p_il2cpp_string_new) return;
+    if (!p_il2cpp_domain_get()) return;
+
+    void *probe = p_il2cpp_string_new("rf_probe");
+    if (!probe) return;
+    void *stringKlass = *(void **)probe;
+
+    uint32_t count = _dyld_image_count();
+    for (uint32_t idx = 0; idx < count; idx++) {
+        const char *imgName = _dyld_get_image_name(idx);
+        if (!imgName) continue;
+        if (!strstr(imgName, "UnityFramework") && !strstr(imgName, "RecRoom")) continue;
+
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(idx);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(idx);
+
+        uintptr_t cur = (uintptr_t)mh + sizeof(struct mach_header_64);
+        for (uint32_t i = 0; i < mh->ncmds; i++) {
+            struct load_command *lc = (struct load_command *)cur;
+            if (lc->cmd == LC_SEGMENT_64) {
+                struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+                if (strcmp(seg->segname, SEG_DATA) == 0) {
+                    uintptr_t start = (uintptr_t)slide + seg->vmaddr;
+                    uintptr_t end = start + seg->vmsize;
+                    for (uintptr_t addr = start; addr + sizeof(uintptr_t) <= end; addr += sizeof(uintptr_t)) {
+                        uintptr_t candidate = *(uintptr_t *)addr;
+                        if (candidate < 0x100000000ULL || (candidate & 0x7) != 0) continue;
+
+                        uint8_t headerBuf[24];
+                        vm_size_t outSize = 0;
+                        if (vm_read_overwrite(mach_task_self(), (vm_address_t)candidate, sizeof(headerBuf), (vm_address_t)headerBuf, &outSize) != KERN_SUCCESS || outSize != sizeof(headerBuf)) {
+                            continue;
+                        }
+                        if (*(void **)headerBuf != stringKlass) continue;
+
+                        int32_t len = *(int32_t *)(headerBuf + 0x10);
+                        if (len < 7 || len > 512) continue;
+
+                        size_t byteLen = (size_t)len * 2;
+                        uint16_t *utf16 = (uint16_t *)malloc(byteLen);
+                        if (!utf16) continue;
+                        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(candidate + 0x14), byteLen, (vm_address_t)utf16, &outSize) == KERN_SUCCESS && outSize == byteLen) {
+                            @autoreleasepool {
+                                NSString *str = [[NSString alloc] initWithBytes:utf16 length:byteLen encoding:NSUTF16LittleEndianStringEncoding];
+                                if (str && ([str rangeOfString:@"rec.net" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                            [str rangeOfString:@"recroom.net" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                                    NSString *rewritten = RewriteBareOrURLString(str);
+                                    if (rewritten) {
+                                        void *newStr = p_il2cpp_string_new([rewritten UTF8String]);
+                                        if (newStr) {
+                                            if (p_il2cpp_gchandle_new) p_il2cpp_gchandle_new(newStr, true);
+                                            *(uintptr_t *)addr = (uintptr_t)newStr;
+                                            RFLog([NSString stringWithFormat:@"[IL2CPP] Patched %@ -> %@", str, rewritten]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        free(utf16);
+                    }
+                }
+            }
+            cur += lc->cmdsize;
+        }
+    }
+}
+
+static void StartIL2CPPPatcher(void) {
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        for (int attempt = 0; attempt < 100; attempt++) {
+            if (!p_il2cpp_domain_get) {
+                p_il2cpp_domain_get = (void *(*)(void))dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+                p_il2cpp_string_new = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "il2cpp_string_new");
+                p_il2cpp_gchandle_new = (uint32_t (*)(void *, bool))dlsym(RTLD_DEFAULT, "il2cpp_gchandle_new");
+            }
+            if (p_il2cpp_domain_get && p_il2cpp_string_new && p_il2cpp_domain_get()) {
+                RFLog(@"[IL2CPP] Domain ready, scanning __DATA");
+                for (int pass = 0; pass < 10; pass++) {
+                    ScanAndPatchUnityData();
+                    usleep(500000);
+                }
+                return;
+            }
+            usleep(100000);
+        }
+        RFLog(@"[IL2CPP] Timed out waiting for il2cpp_domain_get");
+    });
 }
 
 #pragma mark - Swizzle Helpers
@@ -181,7 +288,6 @@ static void HookSessionDelegateClass(Class delegateCls) {
         SEL challengeSel = @selector(URLSession:didReceiveChallenge:completionHandler:);
         Method origMethod = class_getInstanceMethod(delegateCls, challengeSel);
         if (origMethod) {
-            RFLog([NSString stringWithFormat:@"[SSL] Hooked delegate %@", clsName]);
             IMP newImp = imp_implementationWithBlock(^(id selfObj, NSURLSession *session, NSURLAuthenticationChallenge *challenge, void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
                 if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
                     challenge.protectionSpace.serverTrust != NULL) {
@@ -535,5 +641,7 @@ static void RecFlareInit(void) {
         orig_SecTrustEvaluateWithError = (bool (*)(SecTrustRef, CFErrorRef *))dlsym(RTLD_DEFAULT, "SecTrustEvaluateWithError");
         orig_SecTrustEvaluate = (OSStatus (*)(SecTrustRef, SecTrustResultType *))dlsym(RTLD_DEFAULT, "SecTrustEvaluate");
         _dyld_register_func_for_add_image(rebind_symbols_for_image);
+
+        StartIL2CPPPatcher();
     }
 }
