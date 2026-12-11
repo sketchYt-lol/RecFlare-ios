@@ -350,6 +350,11 @@ static void ProbeIL2CPP(void) {
     void *(*fn_img_cls)(void *, size_t) = dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
     const char *(*fn_cls_name)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
     const char *(*fn_cls_ns)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_namespace");
+    void *(*fn_cls_fields)(void *, void **) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_fields");
+    const char *(*fn_fld_name)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_field_get_name");
+    int (*fn_fld_flags)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_field_get_flags");
+    void *(*fn_cls_methods)(void *, void **) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_methods");
+    const char *(*fn_mth_name)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
 
     if (!fn_domain_get || !fn_thread_attach || !fn_get_assemblies || !fn_asm_image ||
         !fn_img_name || !fn_img_cls_count || !fn_img_cls || !fn_cls_name || !fn_cls_ns) {
@@ -358,15 +363,11 @@ static void ProbeIL2CPP(void) {
     }
 
     void *dom = fn_domain_get();
-    if (!dom) {
-        RFLog(@"[IL2CPP] Domain not ready");
-        return;
-    }
+    if (!dom) return;
     fn_thread_attach(dom);
 
     size_t asmCount = 0;
     void **assemblies = fn_get_assemblies(dom, &asmCount);
-    RFLog(@"[IL2CPP] Assemblies: %zu", asmCount);
 
     int hits = 0;
     for (size_t a = 0; a < asmCount; a++) {
@@ -375,9 +376,11 @@ static void ProbeIL2CPP(void) {
         const char *imgName = fn_img_name(img);
         size_t clsCount = fn_img_cls_count(img);
 
-        if (imgName && (strcasestr(imgName, "BestHTTP") || strcasestr(imgName, "RecNet") || strcasestr(imgName, "Assembly-CSharp"))) {
+        if (imgName && strcasestr(imgName, "BestHTTP")) {
             RFLog(@"[IL2CPP] Assembly: %s (%zu classes)", imgName, clsCount);
         }
+
+        BOOL isUtilities = (imgName && strcmp(imgName, "RecNet.Utilities.dll") == 0);
 
         for (size_t c = 0; c < clsCount; c++) {
             void *klass = fn_img_cls(img, c);
@@ -385,21 +388,42 @@ static void ProbeIL2CPP(void) {
             const char *name = fn_cls_name(klass);
             const char *ns = fn_cls_ns(klass);
             if (!name) continue;
+            if (ns && strcasestr(ns, "Utf8Json")) continue;
 
-            if ((ns && (strcasestr(ns, "BestHTTP") || strcasestr(ns, "RecNet"))) ||
-                strcasestr(name, "HTTPRequest") ||
-                strcasestr(name, "HTTPManager") ||
+            BOOL isTarget = isUtilities ||
+                (ns && strcasestr(ns, "BestHTTP") && (strcasestr(name, "HTTPManager") || strcasestr(name, "HTTPRequest") || strcasestr(name, "Verifyer"))) ||
                 strcasestr(name, "NameServer") ||
-                strcasestr(name, "CertificateVerifyer") ||
-                strcasestr(name, "TlsClient")) {
-                if (hits < 40) {
+                strcasestr(name, "BestHttp") ||
+                strcasestr(name, "CertificateVerifyer");
+
+            if (isTarget) {
+                if (hits < 50) {
                     RFLog(@"[IL2CPP] Class: %s.%s (in %s)", ns ? ns : "", name, imgName ? imgName : "");
+                    if (fn_cls_fields && fn_fld_name && fn_fld_flags) {
+                        void *fiter = NULL;
+                        void *fld = NULL;
+                        while ((fld = fn_cls_fields(klass, &fiter)) != NULL) {
+                            int flags = fn_fld_flags(fld);
+                            if (flags & 0x0010) {
+                                RFLog(@"[IL2CPP]   static field: %s (flags=0x%x)", fn_fld_name(fld), flags);
+                            }
+                        }
+                    }
+                    if (fn_cls_methods && fn_mth_name && (strcasestr(name, "HTTPManager") || strcasestr(name, "HTTPRequest") || strcasestr(name, "NameServer"))) {
+                        void *miter = NULL;
+                        void *mth = NULL;
+                        int mc = 0;
+                        while ((mth = fn_cls_methods(klass, &miter)) != NULL && mc < 12) {
+                            RFLog(@"[IL2CPP]   method: %s", fn_mth_name(mth));
+                            mc++;
+                        }
+                    }
                 }
                 hits++;
             }
         }
     }
-    RFLog(@"[IL2CPP] Probe done (total hits=%d)", hits);
+    RFLog(@"[IL2CPP] Probe done (filtered hits=%d)", hits);
 }
 
 #pragma mark - Objective-C Method Swizzling
