@@ -1,0 +1,9 @@
+Package: com.recflare.redirect
+Name: RecFlareRedirect
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Redirects recroom.net to RecFlare.net and ns.recroom.net to ns.recflare.net for Rec Room iOS.
+Maintainer: RecFlare
+Author: RecFlare
+Section: Tweaks
+Depends: mobilesubstrate
