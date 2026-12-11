@@ -165,15 +165,68 @@ static void (*p_il2cpp_thread_detach)(void *thread);
 static void *(*p_il2cpp_string_new)(const char *str);
 static uint32_t (*p_il2cpp_gchandle_new)(void *obj, bool pinned);
 
-static BOOL IsAddressWritable(uintptr_t addr) {
-    vm_address_t regionAddr = (vm_address_t)addr;
-    vm_size_t regionSize = 0;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t objectName = MACH_PORT_NULL;
-    kern_return_t kr = vm_region_64(mach_task_self(), &regionAddr, &regionSize, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &infoCount, &objectName);
-    if (kr != KERN_SUCCESS) return NO;
-    return (addr >= regionAddr && addr + sizeof(uintptr_t) <= regionAddr + regionSize && (info.protection & VM_PROT_WRITE) != 0);
+static void ScanRangeForStrings(uintptr_t start, uintptr_t end, void *stringKlass) {
+    uintptr_t cursor = start;
+    while (cursor < end) {
+        vm_address_t regionAddr = (vm_address_t)cursor;
+        vm_size_t regionSize = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t objectName = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &regionAddr, &regionSize, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &infoCount, &objectName) != KERN_SUCCESS || regionSize == 0) {
+            break;
+        }
+        uintptr_t regStart = regionAddr > cursor ? regionAddr : cursor;
+        uintptr_t regEnd = regionAddr + regionSize;
+        if (regEnd > end) regEnd = end;
+        if (regStart >= regEnd) {
+            cursor = regionAddr + regionSize;
+            continue;
+        }
+
+        BOOL readable = (info.protection & VM_PROT_READ) != 0;
+        BOOL writable = (info.protection & VM_PROT_WRITE) != 0;
+        if (readable && writable) {
+            for (uintptr_t addr = (regStart + 7) & ~7ULL; addr + sizeof(uintptr_t) <= regEnd; addr += sizeof(uintptr_t)) {
+                uintptr_t candidate = *(uintptr_t *)addr;
+                if (candidate < 0x100000000ULL || (candidate & 0x7) != 0) continue;
+
+                uint8_t headerBuf[24];
+                vm_size_t outSize = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)candidate, sizeof(headerBuf), (vm_address_t)headerBuf, &outSize) != KERN_SUCCESS || outSize != sizeof(headerBuf)) {
+                    continue;
+                }
+                if (*(void **)headerBuf != stringKlass) continue;
+
+                int32_t len = *(int32_t *)(headerBuf + 0x10);
+                if (len < 7 || len > 512) continue;
+
+                size_t byteLen = (size_t)len * 2;
+                uint16_t *utf16 = (uint16_t *)malloc(byteLen);
+                if (!utf16) continue;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)(candidate + 0x14), byteLen, (vm_address_t)utf16, &outSize) == KERN_SUCCESS && outSize == byteLen) {
+                    @autoreleasepool {
+                        NSString *str = [[NSString alloc] initWithBytes:utf16 length:byteLen encoding:NSUTF16LittleEndianStringEncoding];
+                        if (str && ([str rangeOfString:@"rec.net" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                    [str rangeOfString:@"recroom.net" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                            NSString *rewritten = RewriteBareOrURLString(str);
+                            RFLog([NSString stringWithFormat:@"[IL2CPP] Found %@ -> %@", str, rewritten ?: @"(no rewrite)"]);
+                            if (rewritten) {
+                                void *newStr = p_il2cpp_string_new([rewritten UTF8String]);
+                                if (newStr) {
+                                    if (p_il2cpp_gchandle_new) p_il2cpp_gchandle_new(newStr, false);
+                                    *(uintptr_t *)addr = (uintptr_t)newStr;
+                                    RFLog([NSString stringWithFormat:@"[IL2CPP] Patched %@ -> %@", str, rewritten]);
+                                }
+                            }
+                        }
+                    }
+                }
+                free(utf16);
+            }
+        }
+        cursor = regEnd;
+    }
 }
 
 static void ScanAndPatchUnityData(void) {
@@ -181,23 +234,18 @@ static void ScanAndPatchUnityData(void) {
     if (!p_il2cpp_domain_get()) return;
 
     void *probe = p_il2cpp_string_new("rf_probe");
-    if (!probe) {
-        RFLog(@"[IL2CPP] Probe returned NULL");
-        return;
-    }
+    if (!probe) return;
     void *stringKlass = *(void **)probe;
-    RFLog([NSString stringWithFormat:@"[IL2CPP] Probe OK, klass=%p", stringKlass]);
 
     uint32_t count = _dyld_image_count();
     for (uint32_t idx = 0; idx < count; idx++) {
         const char *imgName = _dyld_get_image_name(idx);
-        if (!imgName) continue;
-        if (!strstr(imgName, "UnityFramework") && !strstr(imgName, "RecRoom")) continue;
+        if (!imgName || !strstr(imgName, "UnityFramework.framework/UnityFramework")) continue;
 
         const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(idx);
         if (!mh || mh->magic != MH_MAGIC_64) continue;
         intptr_t slide = _dyld_get_image_vmaddr_slide(idx);
-        RFLog([NSString stringWithFormat:@"[IL2CPP] Checking image %s", imgName]);
+        RFLog(@"[IL2CPP] Scanning UnityFramework __DATA...");
 
         uintptr_t cur = (uintptr_t)mh + sizeof(struct mach_header_64);
         for (uint32_t i = 0; i < mh->ncmds; i++) {
@@ -214,92 +262,39 @@ static void ScanAndPatchUnityData(void) {
                         }
                         uintptr_t start = (uintptr_t)slide + sect->addr;
                         uintptr_t end = start + sect->size;
-                        for (uintptr_t addr = start; addr + sizeof(uintptr_t) <= end; addr += sizeof(uintptr_t)) {
-                            uintptr_t candidate = 0;
-                            vm_size_t outSize = 0;
-                            if (vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof(candidate), (vm_address_t)&candidate, &outSize) != KERN_SUCCESS || outSize != sizeof(candidate)) {
-                                continue;
-                            }
-                            if (candidate < 0x100000000ULL || (candidate & 0x7) != 0) continue;
-
-                            uint8_t headerBuf[24];
-                            if (vm_read_overwrite(mach_task_self(), (vm_address_t)candidate, sizeof(headerBuf), (vm_address_t)headerBuf, &outSize) != KERN_SUCCESS || outSize != sizeof(headerBuf)) {
-                                continue;
-                            }
-                            if (*(void **)headerBuf != stringKlass) continue;
-
-                            int32_t len = *(int32_t *)(headerBuf + 0x10);
-                            if (len < 7 || len > 512) continue;
-
-                            size_t byteLen = (size_t)len * 2;
-                            uint16_t *utf16 = (uint16_t *)malloc(byteLen);
-                            if (!utf16) continue;
-                            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(candidate + 0x14), byteLen, (vm_address_t)utf16, &outSize) == KERN_SUCCESS && outSize == byteLen) {
-                                @autoreleasepool {
-                                    NSString *str = [[NSString alloc] initWithBytes:utf16 length:byteLen encoding:NSUTF16LittleEndianStringEncoding];
-                                    if (str && ([str rangeOfString:@"rec.net" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                                                [str rangeOfString:@"recroom.net" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-                                        NSString *rewritten = RewriteBareOrURLString(str);
-                                        RFLog([NSString stringWithFormat:@"[IL2CPP] Found %@ -> %@", str, rewritten ?: @"(no rewrite)"]);
-                                        if (rewritten && IsAddressWritable(addr)) {
-                                            void *newStr = p_il2cpp_string_new([rewritten UTF8String]);
-                                            if (newStr) {
-                                                if (p_il2cpp_gchandle_new) p_il2cpp_gchandle_new(newStr, false);
-                                                *(uintptr_t *)addr = (uintptr_t)newStr;
-                                                RFLog([NSString stringWithFormat:@"[IL2CPP] Patched %@ -> %@", str, rewritten]);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            free(utf16);
-                        }
+                        ScanRangeForStrings(start, end, stringKlass);
                     }
                 }
             }
             cur += lc->cmdsize;
         }
     }
+    RFLog(@"[IL2CPP] Scan complete");
 }
 
-static void RunIL2CPPPass(int remaining) {
-    if (!p_il2cpp_domain_get) {
+static void StartIL2CPPPatcher(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         p_il2cpp_domain_get = (void *(*)(void))dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
         p_il2cpp_thread_current = (void *(*)(void))dlsym(RTLD_DEFAULT, "il2cpp_thread_current");
         p_il2cpp_thread_attach = (void *(*)(void *))dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
         p_il2cpp_thread_detach = (void (*)(void *))dlsym(RTLD_DEFAULT, "il2cpp_thread_detach");
         p_il2cpp_string_new = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "il2cpp_string_new");
         p_il2cpp_gchandle_new = (uint32_t (*)(void *, bool))dlsym(RTLD_DEFAULT, "il2cpp_gchandle_new");
-        RFLog([NSString stringWithFormat:@"[IL2CPP] Symbols: dom=%p str=%p attach=%p", p_il2cpp_domain_get, p_il2cpp_string_new, p_il2cpp_thread_attach]);
-    }
 
-    void *dom = p_il2cpp_domain_get ? p_il2cpp_domain_get() : NULL;
-    if (dom && p_il2cpp_string_new) {
-        BOOL attachedHere = NO;
-        void *thread = p_il2cpp_thread_current ? p_il2cpp_thread_current() : NULL;
-        if (!thread && p_il2cpp_thread_attach) {
-            RFLog(@"[IL2CPP] Attaching thread...");
-            thread = p_il2cpp_thread_attach(dom);
-            attachedHere = YES;
+        void *dom = p_il2cpp_domain_get ? p_il2cpp_domain_get() : NULL;
+        if (!dom || !p_il2cpp_string_new || !p_il2cpp_thread_attach) {
+            RFLog(@"[IL2CPP] Symbols not ready");
+            return;
         }
-        RFLog(@"[IL2CPP] Scanning __DATA...");
-        ScanAndPatchUnityData();
-        RFLog(@"[IL2CPP] Scan complete");
-        if (attachedHere && p_il2cpp_thread_detach && thread) {
+
+        void *thread = p_il2cpp_thread_attach(dom);
+        for (int pass = 0; pass < 5; pass++) {
+            ScanAndPatchUnityData();
+            usleep(1000000);
+        }
+        if (p_il2cpp_thread_detach && thread) {
             p_il2cpp_thread_detach(thread);
         }
-    }
-
-    if (remaining > 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            RunIL2CPPPass(remaining - 1);
-        });
-    }
-}
-
-static void StartIL2CPPPatcher(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        RunIL2CPPPass(5);
     });
 }
 
