@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <netdb.h>
+#import <sys/socket.h>
 #import <arpa/inet.h>
 #import <mach/mach.h>
 #import <mach-o/dyld.h>
@@ -61,8 +62,11 @@ static void RFLog(NSString *fmt, ...) {
     }
 }
 
-#pragma mark - Domain Rewriting Helpers
+#pragma mark - Domain & URL Rewriting (All rec.net / recroom.net Variations)
 
+// Rewrites exact "rec.net", "recroom.net", or any "<subdomains>.rec.net" / "<subdomains>.recroom.net"
+// (case-insensitive, such as ns.rec.net, API.rec.net, auth.rec.net, etc.) to "<subdomains>.recflare.net"
+// or "recflare.net".
 static BOOL RewriteCStringLen(const char *inStr, size_t inLen, char *outBuf, size_t outCap, size_t *outLenOut) {
     if (!inStr || !outBuf || outCap == 0) return NO;
     BOOL changed = NO;
@@ -70,25 +74,26 @@ static BOOL RewriteCStringLen(const char *inStr, size_t inLen, char *outBuf, siz
     size_t o = 0;
 
     while (i < inLen) {
-        BOOL boundaryBefore = (i == 0 || !isalnum((unsigned char)inStr[i - 1]));
+        BOOL boundaryBefore = (i == 0 || !isalnum((unsigned char)inStr[i - 1]) && inStr[i - 1] != '-' && inStr[i - 1] != '.');
 
-        if (boundaryBefore && i + 11 <= inLen && strncasecmp(inStr + i, "recroom.net", 11) == 0) {
-            BOOL boundaryAfter = (i + 11 == inLen || !isalnum((unsigned char)inStr[i + 11]));
-            if (boundaryAfter && o + 12 < outCap) {
-                memcpy(outBuf + o, "recflare.net", 12);
-                o += 12;
-                i += 11;
-                changed = YES;
-                continue;
-            }
+        const char *matchedBase = NULL;
+        size_t matchedBaseLen = 0;
+
+        if (boundaryBefore && i + 11 <= inLen && strncasecmp(inStr + i, "recroom.net", 11) == 0 &&
+            (i + 11 == inLen || !isalnum((unsigned char)inStr[i + 11]))) {
+            matchedBase = inStr + i;
+            matchedBaseLen = 11;
+        } else if (boundaryBefore && i + 7 <= inLen && strncasecmp(inStr + i, "rec.net", 7) == 0 &&
+                   (i + 7 == inLen || !isalnum((unsigned char)inStr[i + 7]))) {
+            matchedBase = inStr + i;
+            matchedBaseLen = 7;
         }
 
-        if (boundaryBefore && i + 7 <= inLen && strncasecmp(inStr + i, "rec.net", 7) == 0) {
-            BOOL boundaryAfter = (i + 7 == inLen || !isalnum((unsigned char)inStr[i + 7]));
-            if (boundaryAfter && o + 12 < outCap) {
+        if (matchedBase) {
+            if (o + 12 < outCap) {
                 memcpy(outBuf + o, "recflare.net", 12);
                 o += 12;
-                i += 7;
+                i += matchedBaseLen;
                 changed = YES;
                 continue;
             }
@@ -103,31 +108,49 @@ static BOOL RewriteCStringLen(const char *inStr, size_t inLen, char *outBuf, siz
     return changed;
 }
 
+static NSString *RewriteStringValue(NSString *str) {
+    if (!str || str.length == 0) return str;
+    const char *cstr = str.UTF8String;
+    if (!cstr) return str;
+    char buf[2048];
+    if (RewriteCStringLen(cstr, strlen(cstr), buf, sizeof(buf), NULL)) {
+        NSString *rewritten = [NSString stringWithUTF8String:buf];
+        if (rewritten && ![rewritten isEqualToString:str]) {
+            return rewritten;
+        }
+    }
+    return str;
+}
+
 static NSString *RewriteHost(NSString *host) {
     if (!host || host.length == 0) return host;
-    const char *cstr = host.UTF8String;
-    if (!cstr) return host;
-    char buf[1024];
-    if (RewriteCStringLen(cstr, strlen(cstr), buf, sizeof(buf), NULL)) {
-        return [NSString stringWithUTF8String:buf];
-    }
-    return host;
+    NSString *rewritten = RewriteStringValue(host);
+    return rewritten ?: host;
 }
 
 static NSURL *RewriteURL(NSURL *url) {
     if (!url) return url;
-    NSString *host = url.host;
-    if (!host) return url;
-    NSString *newHost = RewriteHost(host);
-    if ([newHost isEqualToString:host]) return url;
+    NSString *absStr = url.absoluteString;
+    if (!absStr || absStr.length == 0) return url;
 
     NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
-    if (!comps) return url;
-    comps.host = newHost;
-    NSURL *rewritten = comps.URL;
-    if (rewritten) {
-        RFLog(@"[URL] %@ -> %@", url.absoluteString, rewritten.absoluteString);
-        return rewritten;
+    BOOL didChange = NO;
+
+    if (comps && comps.host) {
+        NSString *newHost = RewriteHost(comps.host);
+        if (![newHost isEqualToString:comps.host]) {
+            comps.host = newHost;
+            didChange = YES;
+        }
+    }
+
+    NSString *rewrittenStr = didChange && comps.URL ? comps.URL.absoluteString : RewriteStringValue(absStr);
+    if (rewrittenStr && ![rewrittenStr isEqualToString:absStr]) {
+        NSURL *rewrittenURL = [NSURL URLWithString:rewrittenStr];
+        if (rewrittenURL) {
+            RFLog(@"[URL] %@ -> %@", absStr, rewrittenURL.absoluteString);
+            return rewrittenURL;
+        }
     }
     return url;
 }
@@ -236,10 +259,11 @@ static void RebindImage(const struct mach_header *header,
     }
 }
 
-#pragma mark - C / Network / TLS Hooks
+#pragma mark - C / Network / TLS / Socket Hooks
 
 static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 static struct hostent *(*orig_gethostbyname)(const char *);
+static int (*orig_connect)(int, const struct sockaddr *, socklen_t);
 static void *(*orig_nw_endpoint_create_host)(const char *, const char *);
 static CFHostRef (*orig_CFHostCreateWithName)(CFAllocatorRef, CFStringRef);
 static CFURLRef (*orig_CFURLCreateWithString)(CFAllocatorRef, CFStringRef, CFURLRef);
@@ -269,6 +293,23 @@ static struct hostent *hook_gethostbyname(const char *name) {
     return orig_gethostbyname(name);
 }
 
+static int hook_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    if (addr) {
+        if (addr->sa_family == AF_INET) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+            char ipStr[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &sin->sin_addr, ipStr, sizeof(ipStr));
+            RFLog(@"[connect v4] %s:%d", ipStr, ntohs(sin->sin_port));
+        } else if (addr->sa_family == AF_INET6) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+            char ipStr[INET6_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET6, &sin6->sin6_addr, ipStr, sizeof(ipStr));
+            RFLog(@"[connect v6] [%s]:%d", ipStr, ntohs(sin6->sin6_port));
+        }
+    }
+    return orig_connect ? orig_connect(sockfd, addr, addrlen) : -1;
+}
+
 static void *hook_nw_endpoint_create_host(const char *hostname, const char *port) {
     if (hostname) {
         char buf[1024];
@@ -293,7 +334,18 @@ static CFHostRef hook_CFHostCreateWithName(CFAllocatorRef allocator, CFStringRef
 }
 
 static CFURLRef hook_CFURLCreateWithString(CFAllocatorRef allocator, CFStringRef URLString, CFURLRef baseURL) {
-    CFURLRef res = orig_CFURLCreateWithString(allocator, URLString, baseURL);
+    CFStringRef targetStr = URLString;
+    NSString *rewrittenStr = nil;
+    if (URLString) {
+        NSString *nsStr = (__bridge NSString *)URLString;
+        NSString *candidate = RewriteStringValue(nsStr);
+        if (candidate && ![candidate isEqualToString:nsStr]) {
+            rewrittenStr = candidate;
+            targetStr = (__bridge CFStringRef)rewrittenStr;
+        }
+    }
+
+    CFURLRef res = orig_CFURLCreateWithString(allocator, targetStr, baseURL);
     if (res) {
         NSURL *nsURL = (__bridge NSURL *)res;
         NSURL *rewritten = RewriteURL(nsURL);
@@ -340,6 +392,7 @@ static void DyldImageAdded(const struct mach_header *header, intptr_t slide) {
     struct RFRebinding rebindings[] = {
         {"getaddrinfo", (void *)hook_getaddrinfo, (void **)&orig_getaddrinfo},
         {"gethostbyname", (void *)hook_gethostbyname, (void **)&orig_gethostbyname},
+        {"connect", (void *)hook_connect, (void **)&orig_connect},
         {"nw_endpoint_create_host", (void *)hook_nw_endpoint_create_host, (void **)&orig_nw_endpoint_create_host},
         {"CFHostCreateWithName", (void *)hook_CFHostCreateWithName, (void **)&orig_CFHostCreateWithName},
         {"CFURLCreateWithString", (void *)hook_CFURLCreateWithString, (void **)&orig_CFURLCreateWithString},
@@ -350,65 +403,14 @@ static void DyldImageAdded(const struct mach_header *header, intptr_t slide) {
     RebindImage(header, slide, rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
 }
 
-#pragma mark - IL2CPP Inspection & Safe Hook Patching
+#pragma mark - IL2CPP Static String Field Rewriting
 
-// Patches an arm64 function entry with an indirect jump (LDR X16, #8; BR X16; .quad target)
-// and returns an executable trampoline that runs the original first 16 bytes then jumps back.
-static void *InstallArm64Hook(void *targetFn, void *replacementFn) {
-    if (!targetFn || !replacementFn) return NULL;
-
-    // Allocate a trampoline page with RWX or RX permissions
-    vm_address_t trampPage = 0;
-    if (vm_allocate(mach_task_self(), &trampPage, vm_page_size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
-        return NULL;
-    }
-
-    uint8_t *origBytes = (uint8_t *)targetFn;
-    uint8_t *tramp = (uint8_t *)trampPage;
-
-    // Copy first 16 bytes (4 arm64 instructions) to trampoline
-    memcpy(tramp, origBytes, 16);
-
-    // Append indirect jump back to targetFn + 16:
-    // LDR X16, [PC, #8] -> 0x58000050
-    // BR  X16           -> 0xD61F0200
-    // .quad (targetFn + 16)
-    uint32_t ldr16 = 0x58000050;
-    uint32_t br16  = 0xD61F0200;
-    uint64_t retAddr = (uint64_t)origBytes + 16;
-
-    memcpy(tramp + 16, &ldr16, 4);
-    memcpy(tramp + 20, &br16, 4);
-    memcpy(tramp + 24, &retAddr, 8);
-
-    vm_protect(mach_task_self(), trampPage, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    sys_icache_invalidate((void *)trampPage, 32);
-
-    // Patch targetFn entry with indirect jump to replacementFn
-    vm_address_t targetPage = (vm_address_t)targetFn & ~(vm_page_size - 1);
-    if (vm_protect(mach_task_self(), targetPage, vm_page_size * 2, FALSE,
-                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
-        return NULL;
-    }
-
-    uint64_t hookAddr = (uint64_t)replacementFn;
-    memcpy(origBytes, &ldr16, 4);
-    memcpy(origBytes + 4, &br16, 4);
-    memcpy(origBytes + 8, &hookAddr, 8);
-
-    vm_protect(mach_task_self(), targetPage, vm_page_size * 2, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    sys_icache_invalidate(targetFn, 16);
-
-    return (void *)trampPage;
-}
-
-static void *(*orig_ns_move_next)(void *stateMachine, void *methodInfo) = NULL;
-static bool hook_ns_move_next(void *stateMachine, void *methodInfo) {
-    RFLog(@"[IL2CPP] <ProcessNameServerResponse>d__144.MoveNext hit (ctx=%p)", stateMachine);
-    if (orig_ns_move_next) {
-        return ((bool (*)(void *, void *))orig_ns_move_next)(stateMachine, methodInfo);
-    }
-    return false;
+static NSString *ReadIl2CppString(void *val) {
+    if (!val || (uintptr_t)val < 0x100000000ULL) return nil;
+    int32_t len = *(int32_t *)((uintptr_t)val + 16);
+    if (len <= 0 || len >= 512) return nil;
+    const uint16_t *chars = (const uint16_t *)((uintptr_t)val + 20);
+    return [[NSString alloc] initWithCharacters:chars length:(NSUInteger)len];
 }
 
 static BOOL g_didProbe2 = NO;
@@ -427,9 +429,9 @@ static void ProbeIL2CPP(void) {
     void *(*fn_cls_fields)(void *, void **) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_fields");
     const char *(*fn_fld_name)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_field_get_name");
     int (*fn_fld_flags)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_field_get_flags");
-    void *(*fn_cls_methods)(void *, void **) = dlsym(RTLD_DEFAULT, "il2cpp_class_get_methods");
-    const char *(*fn_mth_name)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
-    void *(*fn_mth_ptr)(void *) = dlsym(RTLD_DEFAULT, "il2cpp_method_get_pointer");
+    void (*fn_fld_static_get)(void *, void *) = dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
+    void (*fn_fld_static_set)(void *, void *) = dlsym(RTLD_DEFAULT, "il2cpp_field_static_set_value");
+    void *(*fn_str_new)(const char *) = dlsym(RTLD_DEFAULT, "il2cpp_string_new");
 
     if (!fn_domain_get || !fn_thread_attach || !fn_get_assemblies || !fn_asm_image ||
         !fn_img_name || !fn_img_cls_count || !fn_img_cls || !fn_cls_name || !fn_cls_ns) {
@@ -461,41 +463,38 @@ static void ProbeIL2CPP(void) {
             const char *ns = fn_cls_ns(klass);
             if (!name) continue;
 
-            if (strcmp(name, "<ProcessNameServerResponse>d__144") == 0) {
-                if (fn_cls_methods && fn_mth_name && fn_mth_ptr && !orig_ns_move_next) {
-                    void *miter = NULL;
-                    void *mth = NULL;
-                    while ((mth = fn_cls_methods(klass, &miter)) != NULL) {
-                        const char *mname = fn_mth_name(mth);
-                        if (mname && strcmp(mname, "MoveNext") == 0) {
-                            void *ptr = fn_mth_ptr(mth);
-                            if (ptr) {
-                                void *tramp = InstallArm64Hook(ptr, (void *)hook_ns_move_next);
-                                if (tramp) {
-                                    orig_ns_move_next = tramp;
-                                    RFLog(@"[IL2CPP] Hooked MoveNext at %p (tramp=%p)", ptr, tramp);
+            if (strcmp(name, "<ProcessNameServerResponse>d__144") == 0 && fn_cls_declaring) {
+                void *parent = fn_cls_declaring(klass);
+                if (parent) {
+                    const char *pName = fn_cls_name(parent);
+                    const char *pNs = fn_cls_ns(parent);
+                    RFLog(@"[IL2CPP] NameServer parent: %s.%s", pNs ? pNs : "", pName ? pName : "");
+                    if (fn_cls_fields && fn_fld_name && fn_fld_flags) {
+                        void *fiter = NULL;
+                        void *fld = NULL;
+                        int fc = 0;
+                        while ((fld = fn_cls_fields(parent, &fiter)) != NULL && fc < 40) {
+                            int flags = fn_fld_flags(fld);
+                            if (flags & 0x0010) {
+                                const char *fname = fn_fld_name(fld);
+                                if (fn_fld_static_get) {
+                                    void *val = NULL;
+                                    fn_fld_static_get(fld, &val);
+                                    NSString *s = ReadIl2CppString(val);
+                                    if (s && s.length > 0) {
+                                        NSString *fixed = RewriteStringValue(s);
+                                        if (![fixed isEqualToString:s] && fn_fld_static_set && fn_str_new) {
+                                            void *newIl2CppStr = fn_str_new(fixed.UTF8String);
+                                            if (newIl2CppStr) {
+                                                fn_fld_static_set(fld, &newIl2CppStr);
+                                                RFLog(@"[IL2CPP]   rewrote static %s: \"%@\" -> \"%@\"", fname, s, fixed);
+                                            }
+                                        } else {
+                                            RFLog(@"[IL2CPP]   str %s = \"%@\"", fname, s);
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                    }
-                }
-
-                if (fn_cls_declaring) {
-                    void *parent = fn_cls_declaring(klass);
-                    if (parent) {
-                        const char *pName = fn_cls_name(parent);
-                        const char *pNs = fn_cls_ns(parent);
-                        RFLog(@"[IL2CPP] NameServer parent: %s.%s", pNs ? pNs : "", pName ? pName : "");
-                        if (fn_cls_fields && fn_fld_name && fn_fld_flags) {
-                            void *fiter = NULL;
-                            void *fld = NULL;
-                            int fc = 0;
-                            while ((fld = fn_cls_fields(parent, &fiter)) != NULL && fc < 30) {
-                                int flags = fn_fld_flags(fld);
-                                if (flags & 0x0010) {
-                                    RFLog(@"[IL2CPP]   parent static field: %s (flags=0x%x)", fn_fld_name(fld), flags);
-                                    fc++;
-                                }
+                                fc++;
                             }
                         }
                     }
@@ -504,13 +503,6 @@ static void ProbeIL2CPP(void) {
 
             if (strcasestr(name, "HTTPUpdateDelegator") || strcasestr(name, "HTTPProxy")) {
                 RFLog(@"[IL2CPP] Class: %s.%s", ns ? ns : "", name);
-                if (fn_cls_methods && fn_mth_name && fn_mth_ptr) {
-                    void *miter = NULL;
-                    void *mth = NULL;
-                    while ((mth = fn_cls_methods(klass, &miter)) != NULL) {
-                        RFLog(@"[IL2CPP]   method: %s (ptr=%p)", fn_mth_name(mth), fn_mth_ptr(mth));
-                    }
-                }
             }
         }
     }
@@ -541,7 +533,8 @@ static void SwizzleClassMethod(Class cls, SEL origSel, IMP newImp, IMP *outOrig)
 
 static id (*orig_NSURL_initWithString_rel)(id, SEL, NSString *, NSURL *);
 static id hook_NSURL_initWithString_rel(id self, SEL _cmd, NSString *str, NSURL *baseURL) {
-    id res = orig_NSURL_initWithString_rel(self, _cmd, str, baseURL);
+    NSString *fixedStr = RewriteStringValue(str);
+    id res = orig_NSURL_initWithString_rel(self, _cmd, fixedStr, baseURL);
     if (res) {
         NSURL *rewritten = RewriteURL((NSURL *)res);
         if (rewritten != res) return rewritten;
@@ -551,7 +544,8 @@ static id hook_NSURL_initWithString_rel(id self, SEL _cmd, NSString *str, NSURL 
 
 static id (*orig_NSURL_URLWithString_rel)(id, SEL, NSString *, NSURL *);
 static id hook_NSURL_URLWithString_rel(id self, SEL _cmd, NSString *str, NSURL *baseURL) {
-    id res = orig_NSURL_URLWithString_rel(self, _cmd, str, baseURL);
+    NSString *fixedStr = RewriteStringValue(str);
+    id res = orig_NSURL_URLWithString_rel(self, _cmd, fixedStr, baseURL);
     if (res) {
         NSURL *rewritten = RewriteURL((NSURL *)res);
         if (rewritten != res) return rewritten;
