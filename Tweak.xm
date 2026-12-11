@@ -1,550 +1,139 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <objc/runtime.h>
-#import <netdb.h>
-#import <string.h>
-#import <stdlib.h>
 #import <dlfcn.h>
-#import <stdint.h>
-#import <mach/mach.h>
+#import <netdb.h>
+#import <arpa/inet.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
+#import <fcntl.h>
+#import <sys/stat.h>
+#import <pthread.h>
+#import <stdarg.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <unistd.h>
+#import <ctype.h>
 
-#pragma mark - Debug Logger
+#pragma mark - Debug Logging
 
-static NSString *LogFilePath(void) {
-    static NSString *path = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        path = [docs stringByAppendingPathComponent:@"recflare_debug.log"];
-    });
-    return path;
-}
+static void RFLog(NSString *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
 
-static void RFLog(NSString *msg) {
-    if (!msg) return;
-    @synchronized (LogFilePath()) {
-        NSString *line = [msg stringByAppendingString:@"\n"];
-        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:LogFilePath()];
-        if (fh) {
+    NSLog(@"[RecFlare] %@", msg);
+
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *docs = paths.firstObject;
+    if (!docs) return;
+    NSString *logPath = [docs stringByAppendingPathComponent:@"recflare_debug.log"];
+    NSString *line = [msg stringByAppendingString:@"\n"];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+    if (!fh) {
+        [[NSFileManager defaultManager] createFileAtPath:logPath contents:data attributes:nil];
+    } else {
+        @try {
             [fh seekToEndOfFile];
             [fh writeData:data];
-            [fh closeFile];
-        } else {
-            [data writeToFile:LogFilePath() atomically:YES];
+        } @catch (NSException *e) {
         }
+        [fh closeFile];
     }
 }
 
-#pragma mark - Host & URL Rewriting Helpers
+#pragma mark - Domain Rewriting Helpers
 
-static NSString *RewriteHostString(NSString *host) {
-    if (!host || host.length == 0) {
-        return nil;
-    }
-    NSString *lower = [host lowercaseString];
+static BOOL RewriteCStringLen(const char *inStr, size_t inLen, char *outBuf, size_t outCap, size_t *outLenOut) {
+    if (!inStr || !outBuf || outCap == 0) return NO;
+    BOOL changed = NO;
+    size_t i = 0;
+    size_t o = 0;
 
-    if ([lower isEqualToString:@"ns.rec.net"] || [lower isEqualToString:@"ns.recroom.net"]) {
-        return @"ns.recflare.net";
-    }
-    if ([lower hasSuffix:@".ns.rec.net"]) {
-        NSString *prefix = [host substringToIndex:(host.length - @".ns.rec.net".length)];
-        return [prefix stringByAppendingString:@".ns.recflare.net"];
-    }
-    if ([lower hasSuffix:@".ns.recroom.net"]) {
-        NSString *prefix = [host substringToIndex:(host.length - @".ns.recroom.net".length)];
-        return [prefix stringByAppendingString:@".ns.recflare.net"];
-    }
+    while (i < inLen) {
+        BOOL boundaryBefore = (i == 0 || !isalnum((unsigned char)inStr[i - 1]));
 
-    if ([lower isEqualToString:@"rec.net"] || [lower isEqualToString:@"recroom.net"]) {
-        return @"recflare.net";
-    }
-    if ([lower hasSuffix:@".rec.net"]) {
-        NSString *prefix = [host substringToIndex:(host.length - @".rec.net".length)];
-        return [prefix stringByAppendingString:@".recflare.net"];
-    }
-    if ([lower hasSuffix:@".recroom.net"]) {
-        NSString *prefix = [host substringToIndex:(host.length - @".recroom.net".length)];
-        return [prefix stringByAppendingString:@".recflare.net"];
-    }
-
-    return nil;
-}
-
-static void MaybeLogHost(NSString *source, NSString *host, NSString *rewritten) {
-    if (!source || !host) return;
-    NSString *lower = [host lowercaseString];
-    if (rewritten || [lower containsString:@"rec"] || [lower containsString:@"photon"] || [lower containsString:@"tachyon"]) {
-        RFLog([NSString stringWithFormat:@"[%@] %@ -> %@", source, host, rewritten ?: @"(unchanged)"]);
-    }
-}
-
-static char *RewriteCStringHost(const char *source, const char *host) {
-    if (!host || host[0] == 0) {
-        return NULL;
-    }
-    @autoreleasepool {
-        NSString *nsHost = [NSString stringWithUTF8String:host];
-        NSString *rewritten = RewriteHostString(nsHost);
-        MaybeLogHost([NSString stringWithUTF8String:source], nsHost, rewritten);
-        if (rewritten) {
-            return strdup([rewritten UTF8String]);
-        }
-    }
-    return NULL;
-}
-
-static NSURL *RewriteURL(NSString *source, NSURL *url) {
-    if (!url) {
-        return nil;
-    }
-    NSString *newHost = RewriteHostString(url.host);
-    MaybeLogHost(source, url.host, newHost);
-    if (!newHost) {
-        return url;
-    }
-    NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
-    if (!components) {
-        return url;
-    }
-    components.host = newHost;
-    return components.URL ?: url;
-}
-
-static NSString *RewriteURLString(NSString *source, NSString *urlString) {
-    if (!urlString || urlString.length == 0) {
-        return urlString;
-    }
-    if ([urlString rangeOfString:@"rec.net" options:NSCaseInsensitiveSearch].location == NSNotFound &&
-        [urlString rangeOfString:@"recroom.net" options:NSCaseInsensitiveSearch].location == NSNotFound) {
-        return urlString;
-    }
-    NSURLComponents *components = [NSURLComponents componentsWithString:urlString];
-    if (components && components.host) {
-        NSString *newHost = RewriteHostString(components.host);
-        MaybeLogHost(source, components.host, newHost);
-        if (newHost) {
-            components.host = newHost;
-            return components.string ?: urlString;
-        }
-    }
-    return urlString;
-}
-
-static NSString *RewriteBareOrURLString(NSString *str) {
-    if (!str || str.length == 0) return nil;
-    NSString *bare = RewriteHostString(str);
-    if (bare) return bare;
-    NSString *urlRewritten = RewriteURLString(nil, str);
-    if (urlRewritten && ![urlRewritten isEqualToString:str]) return urlRewritten;
-    return nil;
-}
-
-static NSURLRequest *RewriteRequest(NSString *source, NSURLRequest *request) {
-    if (!request || !request.URL) {
-        return request;
-    }
-    NSURL *rewrittenURL = RewriteURL(source, request.URL);
-    if (rewrittenURL == request.URL || [rewrittenURL isEqual:request.URL]) {
-        return request;
-    }
-    NSMutableURLRequest *mutableReq = [request mutableCopy];
-    mutableReq.URL = rewrittenURL;
-    return [mutableReq copy];
-}
-
-#pragma mark - IL2CPP String Literal Patcher
-
-static void *(*p_il2cpp_domain_get)(void);
-static void *(*p_il2cpp_thread_current)(void);
-static void *(*p_il2cpp_thread_attach)(void *domain);
-static void (*p_il2cpp_thread_detach)(void *thread);
-static void *(*p_il2cpp_string_new)(const char *str);
-static uint32_t (*p_il2cpp_gchandle_new)(void *obj, bool pinned);
-
-static void ScanRangeForStrings(uintptr_t start, uintptr_t end, void *stringKlass) {
-    uintptr_t cursor = start;
-    while (cursor < end) {
-        vm_address_t regionAddr = (vm_address_t)cursor;
-        vm_size_t regionSize = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t objectName = MACH_PORT_NULL;
-        if (vm_region_64(mach_task_self(), &regionAddr, &regionSize, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &infoCount, &objectName) != KERN_SUCCESS || regionSize == 0) {
-            break;
-        }
-        uintptr_t regStart = regionAddr > cursor ? regionAddr : cursor;
-        uintptr_t regEnd = regionAddr + regionSize;
-        if (regEnd > end) regEnd = end;
-        if (regStart >= regEnd) {
-            cursor = regionAddr + regionSize;
-            continue;
-        }
-
-        BOOL readable = (info.protection & VM_PROT_READ) != 0;
-        BOOL writable = (info.protection & VM_PROT_WRITE) != 0;
-        if (readable && writable) {
-            for (uintptr_t addr = (regStart + 7) & ~7ULL; addr + sizeof(uintptr_t) <= regEnd; addr += sizeof(uintptr_t)) {
-                uintptr_t candidate = *(uintptr_t *)addr;
-                if (candidate < 0x100000000ULL || (candidate & 0x7) != 0) continue;
-
-                uint8_t headerBuf[24];
-                vm_size_t outSize = 0;
-                if (vm_read_overwrite(mach_task_self(), (vm_address_t)candidate, sizeof(headerBuf), (vm_address_t)headerBuf, &outSize) != KERN_SUCCESS || outSize != sizeof(headerBuf)) {
-                    continue;
-                }
-                if (*(void **)headerBuf != stringKlass) continue;
-
-                int32_t len = *(int32_t *)(headerBuf + 0x10);
-                if (len < 7 || len > 512) continue;
-
-                size_t byteLen = (size_t)len * 2;
-                uint16_t *utf16 = (uint16_t *)malloc(byteLen);
-                if (!utf16) continue;
-                if (vm_read_overwrite(mach_task_self(), (vm_address_t)(candidate + 0x14), byteLen, (vm_address_t)utf16, &outSize) == KERN_SUCCESS && outSize == byteLen) {
-                    @autoreleasepool {
-                        NSString *str = [[NSString alloc] initWithBytes:utf16 length:byteLen encoding:NSUTF16LittleEndianStringEncoding];
-                        if (str && ([str rangeOfString:@"rec.net" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                                    [str rangeOfString:@"recroom.net" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-                            NSString *rewritten = RewriteBareOrURLString(str);
-                            RFLog([NSString stringWithFormat:@"[IL2CPP] Found %@ -> %@", str, rewritten ?: @"(no rewrite)"]);
-                            if (rewritten) {
-                                void *newStr = p_il2cpp_string_new([rewritten UTF8String]);
-                                if (newStr) {
-                                    if (p_il2cpp_gchandle_new) p_il2cpp_gchandle_new(newStr, false);
-                                    *(uintptr_t *)addr = (uintptr_t)newStr;
-                                    RFLog([NSString stringWithFormat:@"[IL2CPP] Patched %@ -> %@", str, rewritten]);
-                                }
-                            }
-                        }
-                    }
-                }
-                free(utf16);
+        if (boundaryBefore && i + 11 <= inLen && strncasecmp(inStr + i, "recroom.net", 11) == 0) {
+            BOOL boundaryAfter = (i + 11 == inLen || !isalnum((unsigned char)inStr[i + 11]));
+            if (boundaryAfter && o + 12 < outCap) {
+                memcpy(outBuf + o, "recflare.net", 12);
+                o += 12;
+                i += 11;
+                changed = YES;
+                continue;
             }
         }
-        cursor = regEnd;
-    }
-}
 
-static void ScanAndPatchUnityData(void) {
-    if (!p_il2cpp_domain_get || !p_il2cpp_string_new) return;
-    if (!p_il2cpp_domain_get()) return;
-
-    void *probe = p_il2cpp_string_new("rf_probe");
-    if (!probe) return;
-    void *stringKlass = *(void **)probe;
-
-    uint32_t count = _dyld_image_count();
-    for (uint32_t idx = 0; idx < count; idx++) {
-        const char *imgName = _dyld_get_image_name(idx);
-        if (!imgName || !strstr(imgName, "UnityFramework.framework/UnityFramework")) continue;
-
-        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(idx);
-        if (!mh || mh->magic != MH_MAGIC_64) continue;
-        intptr_t slide = _dyld_get_image_vmaddr_slide(idx);
-        RFLog(@"[IL2CPP] Scanning UnityFramework __DATA...");
-
-        uintptr_t cur = (uintptr_t)mh + sizeof(struct mach_header_64);
-        for (uint32_t i = 0; i < mh->ncmds; i++) {
-            struct load_command *lc = (struct load_command *)cur;
-            if (lc->cmd == LC_SEGMENT_64) {
-                struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-                if (strcmp(seg->segname, SEG_DATA) == 0) {
-                    for (uint32_t j = 0; j < seg->nsects; j++) {
-                        struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64) + j * sizeof(struct section_64));
-                        if (strcmp(sect->sectname, "__data") != 0 &&
-                            strcmp(sect->sectname, "__bss") != 0 &&
-                            strcmp(sect->sectname, "__common") != 0) {
-                            continue;
-                        }
-                        uintptr_t start = (uintptr_t)slide + sect->addr;
-                        uintptr_t end = start + sect->size;
-                        ScanRangeForStrings(start, end, stringKlass);
-                    }
-                }
-            }
-            cur += lc->cmdsize;
-        }
-    }
-    RFLog(@"[IL2CPP] Scan complete");
-}
-
-static void StartIL2CPPPatcher(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        p_il2cpp_domain_get = (void *(*)(void))dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-        p_il2cpp_thread_current = (void *(*)(void))dlsym(RTLD_DEFAULT, "il2cpp_thread_current");
-        p_il2cpp_thread_attach = (void *(*)(void *))dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
-        p_il2cpp_thread_detach = (void (*)(void *))dlsym(RTLD_DEFAULT, "il2cpp_thread_detach");
-        p_il2cpp_string_new = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "il2cpp_string_new");
-        p_il2cpp_gchandle_new = (uint32_t (*)(void *, bool))dlsym(RTLD_DEFAULT, "il2cpp_gchandle_new");
-
-        void *dom = p_il2cpp_domain_get ? p_il2cpp_domain_get() : NULL;
-        if (!dom || !p_il2cpp_string_new || !p_il2cpp_thread_attach) {
-            RFLog(@"[IL2CPP] Symbols not ready");
-            return;
-        }
-
-        void *thread = p_il2cpp_thread_attach(dom);
-        for (int pass = 0; pass < 5; pass++) {
-            ScanAndPatchUnityData();
-            usleep(1000000);
-        }
-        if (p_il2cpp_thread_detach && thread) {
-            p_il2cpp_thread_detach(thread);
-        }
-    });
-}
-
-#pragma mark - Swizzle Helpers
-
-static void SwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel) {
-    if (!cls) return;
-    Method origMethod = class_getInstanceMethod(cls, origSel);
-    Method swizMethod = class_getInstanceMethod(cls, swizSel);
-    if (!origMethod || !swizMethod) return;
-    if (class_addMethod(cls, origSel, method_getImplementation(swizMethod), method_getTypeEncoding(swizMethod))) {
-        class_replaceMethod(cls, swizSel, method_getImplementation(origMethod), method_getTypeEncoding(origMethod));
-    } else {
-        method_exchangeImplementations(origMethod, swizMethod);
-    }
-}
-
-static void SwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
-    if (!cls) return;
-    SwizzleInstanceMethod(object_getClass((id)cls), origSel, swizSel);
-}
-
-#pragma mark - SSL Pinning Bypass for NSURLSession Delegates
-
-static NSMutableSet<NSString *> *sHookedDelegateClasses;
-
-static void HookSessionDelegateClass(Class delegateCls) {
-    if (!delegateCls) return;
-    @synchronized (sHookedDelegateClasses) {
-        NSString *clsName = NSStringFromClass(delegateCls);
-        if ([sHookedDelegateClasses containsObject:clsName]) {
-            return;
-        }
-        [sHookedDelegateClasses addObject:clsName];
-
-        SEL challengeSel = @selector(URLSession:didReceiveChallenge:completionHandler:);
-        Method origMethod = class_getInstanceMethod(delegateCls, challengeSel);
-        if (origMethod) {
-            IMP newImp = imp_implementationWithBlock(^(id selfObj, NSURLSession *session, NSURLAuthenticationChallenge *challenge, void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
-                if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
-                    challenge.protectionSpace.serverTrust != NULL) {
-                    NSURLCredential *cred = [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
-                    completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
-                    return;
-                }
-                completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
-            });
-            method_setImplementation(origMethod, newImp);
-        }
-    }
-}
-
-#pragma mark - NSURL / NSURLComponents / NSURLRequest / NSURLSession Categories
-
-@implementation NSURL (RecFlareRedirect)
-+ (instancetype)rf_URLWithString:(NSString *)URLString {
-    return [self rf_URLWithString:RewriteURLString(@"NSURL+", URLString)];
-}
-+ (instancetype)rf_URLWithString:(NSString *)URLString relativeToURL:(NSURL *)baseURL {
-    return [self rf_URLWithString:RewriteURLString(@"NSURL+rel", URLString) relativeToURL:RewriteURL(@"NSURL+base", baseURL)];
-}
-- (instancetype)rf_initWithString:(NSString *)URLString {
-    return [self rf_initWithString:RewriteURLString(@"NSURL-", URLString)];
-}
-- (instancetype)rf_initWithString:(NSString *)URLString relativeToURL:(NSURL *)baseURL {
-    return [self rf_initWithString:RewriteURLString(@"NSURL-rel", URLString) relativeToURL:RewriteURL(@"NSURL-base", baseURL)];
-}
-@end
-
-@implementation NSURLComponents (RecFlareRedirect)
-+ (instancetype)rf_componentsWithString:(NSString *)URLString {
-    return [self rf_componentsWithString:RewriteURLString(@"NSURLComponents+", URLString)];
-}
-+ (instancetype)rf_componentsWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve {
-    return [self rf_componentsWithURL:RewriteURL(@"NSURLComponents+url", url) resolvingAgainstBaseURL:resolve];
-}
-- (instancetype)rf_initWithString:(NSString *)URLString {
-    return [self rf_initWithString:RewriteURLString(@"NSURLComponents-", URLString)];
-}
-- (void)rf_setHost:(NSString *)host {
-    NSString *newHost = RewriteHostString(host);
-    MaybeLogHost(@"NSURLComponents.setHost", host, newHost);
-    [self rf_setHost:(newHost ?: host)];
-}
-@end
-
-@implementation NSURLRequest (RecFlareRedirect)
-+ (instancetype)rf_requestWithURL:(NSURL *)URL {
-    return [self rf_requestWithURL:RewriteURL(@"NSURLRequest+", URL)];
-}
-+ (instancetype)rf_requestWithURL:(NSURL *)URL cachePolicy:(NSURLRequestCachePolicy)cachePolicy timeoutInterval:(NSTimeInterval)timeoutInterval {
-    return [self rf_requestWithURL:RewriteURL(@"NSURLRequest+p", URL) cachePolicy:cachePolicy timeoutInterval:timeoutInterval];
-}
-- (instancetype)rf_initWithURL:(NSURL *)URL {
-    return [self rf_initWithURL:RewriteURL(@"NSURLRequest-", URL)];
-}
-- (instancetype)rf_initWithURL:(NSURL *)URL cachePolicy:(NSURLRequestCachePolicy)cachePolicy timeoutInterval:(NSTimeInterval)timeoutInterval {
-    return [self rf_initWithURL:RewriteURL(@"NSURLRequest-p", URL) cachePolicy:cachePolicy timeoutInterval:timeoutInterval];
-}
-@end
-
-@implementation NSMutableURLRequest (RecFlareRedirect)
-- (void)rf_setURL:(NSURL *)URL {
-    [self rf_setURL:RewriteURL(@"NSMutableURLRequest.setURL", URL)];
-}
-@end
-
-@implementation NSURLSession (RecFlareRedirect)
-+ (NSURLSession *)rf_sessionWithConfiguration:(NSURLSessionConfiguration *)configuration delegate:(id<NSURLSessionDelegate>)delegate delegateQueue:(NSOperationQueue *)queue {
-    if (delegate) {
-        HookSessionDelegateClass([delegate class]);
-    }
-    return [self rf_sessionWithConfiguration:configuration delegate:delegate delegateQueue:queue];
-}
-- (NSURLSessionDataTask *)rf_dataTaskWithURL:(NSURL *)url {
-    return [self rf_dataTaskWithURL:RewriteURL(@"NSURLSession.dataURL", url)];
-}
-- (NSURLSessionDataTask *)rf_dataTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_dataTaskWithURL:RewriteURL(@"NSURLSession.dataURLh", url) completionHandler:completionHandler];
-}
-- (NSURLSessionDataTask *)rf_dataTaskWithRequest:(NSURLRequest *)request {
-    return [self rf_dataTaskWithRequest:RewriteRequest(@"NSURLSession.dataReq", request)];
-}
-- (NSURLSessionDataTask *)rf_dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_dataTaskWithRequest:RewriteRequest(@"NSURLSession.dataReqh", request) completionHandler:completionHandler];
-}
-- (NSURLSessionDownloadTask *)rf_downloadTaskWithURL:(NSURL *)url {
-    return [self rf_downloadTaskWithURL:RewriteURL(@"NSURLSession.dlURL", url)];
-}
-- (NSURLSessionDownloadTask *)rf_downloadTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_downloadTaskWithURL:RewriteURL(@"NSURLSession.dlURLh", url) completionHandler:completionHandler];
-}
-- (NSURLSessionDownloadTask *)rf_downloadTaskWithRequest:(NSURLRequest *)request {
-    return [self rf_downloadTaskWithRequest:RewriteRequest(@"NSURLSession.dlReq", request)];
-}
-- (NSURLSessionDownloadTask *)rf_downloadTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_downloadTaskWithRequest:RewriteRequest(@"NSURLSession.dlReqh", request) completionHandler:completionHandler];
-}
-- (NSURLSessionUploadTask *)rf_uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData {
-    return [self rf_uploadTaskWithRequest:RewriteRequest(@"NSURLSession.upData", request) fromData:bodyData];
-}
-- (NSURLSessionUploadTask *)rf_uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_uploadTaskWithRequest:RewriteRequest(@"NSURLSession.upDatah", request) fromData:bodyData completionHandler:completionHandler];
-}
-- (NSURLSessionUploadTask *)rf_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL {
-    return [self rf_uploadTaskWithRequest:RewriteRequest(@"NSURLSession.upFile", request) fromFile:fileURL];
-}
-- (NSURLSessionUploadTask *)rf_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self rf_uploadTaskWithRequest:RewriteRequest(@"NSURLSession.upFileh", request) fromFile:fileURL completionHandler:completionHandler];
-}
-- (NSURLSessionUploadTask *)rf_uploadTaskWithStreamedRequest:(NSURLRequest *)request {
-    return [self rf_uploadTaskWithStreamedRequest:RewriteRequest(@"NSURLSession.upStream", request)];
-}
-- (NSURLSessionWebSocketTask *)rf_webSocketTaskWithURL:(NSURL *)url {
-    return [self rf_webSocketTaskWithURL:RewriteURL(@"NSURLSession.ws", url)];
-}
-- (NSURLSessionWebSocketTask *)rf_webSocketTaskWithURL:(NSURL *)url protocols:(NSArray<NSString *> *)protocols {
-    return [self rf_webSocketTaskWithURL:RewriteURL(@"NSURLSession.wsp", url) protocols:protocols];
-}
-@end
-
-#pragma mark - C / CoreFoundation / Security / Network.framework Hooks (Fishhook)
-
-static int (*orig_getaddrinfo)(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res);
-static struct hostent *(*orig_gethostbyname)(const char *name);
-static void *(*orig_nw_endpoint_create_host)(const char *hostname, const char *port);
-static void *(*orig_CFHostCreateWithName)(CFAllocatorRef allocator, CFStringRef hostname);
-static CFURLRef (*orig_CFURLCreateWithString)(CFAllocatorRef allocator, CFStringRef URLString, CFURLRef baseURL);
-static OSStatus (*orig_SSLSetPeerDomainName)(void *context, const char *peerName, size_t peerNameLen);
-static bool (*orig_SecTrustEvaluateWithError)(SecTrustRef trust, CFErrorRef *error);
-static OSStatus (*orig_SecTrustEvaluate)(SecTrustRef trust, SecTrustResultType *result);
-
-static int hooked_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
-    char *rewritten = RewriteCStringHost("getaddrinfo", node);
-    int ret = orig_getaddrinfo(rewritten ? rewritten : node, service, hints, res);
-    if (rewritten) free(rewritten);
-    return ret;
-}
-
-static struct hostent *hooked_gethostbyname(const char *name) {
-    char *rewritten = RewriteCStringHost("gethostbyname", name);
-    struct hostent *ret = orig_gethostbyname(rewritten ? rewritten : name);
-    if (rewritten) free(rewritten);
-    return ret;
-}
-
-static void *hooked_nw_endpoint_create_host(const char *hostname, const char *port) {
-    char *rewritten = RewriteCStringHost("nw_endpoint", hostname);
-    void *ret = orig_nw_endpoint_create_host(rewritten ? rewritten : hostname, port);
-    if (rewritten) free(rewritten);
-    return ret;
-}
-
-static void *hooked_CFHostCreateWithName(CFAllocatorRef allocator, CFStringRef hostname) {
-    @autoreleasepool {
-        NSString *nsHost = (__bridge NSString *)hostname;
-        NSString *rewritten = RewriteHostString(nsHost);
-        MaybeLogHost(@"CFHost", nsHost, rewritten);
-        return orig_CFHostCreateWithName(allocator, (__bridge CFStringRef)(rewritten ?: nsHost));
-    }
-}
-
-static CFURLRef hooked_CFURLCreateWithString(CFAllocatorRef allocator, CFStringRef URLString, CFURLRef baseURL) {
-    @autoreleasepool {
-        NSString *nsURL = (__bridge NSString *)URLString;
-        NSString *rewritten = RewriteURLString(@"CFURL", nsURL);
-        NSURL *rewrittenBase = RewriteURL(@"CFURL.base", (__bridge NSURL *)baseURL);
-        return orig_CFURLCreateWithString(allocator,
-                                          (__bridge CFStringRef)rewritten,
-                                          (__bridge CFURLRef)rewrittenBase);
-    }
-}
-
-static OSStatus hooked_SSLSetPeerDomainName(void *context, const char *peerName, size_t peerNameLen) {
-    if (peerName && peerNameLen > 0) {
-        @autoreleasepool {
-            NSString *nsHost = [[NSString alloc] initWithBytes:peerName length:peerNameLen encoding:NSUTF8StringEncoding];
-            NSString *rewritten = RewriteHostString(nsHost);
-            MaybeLogHost(@"SSLSetPeerDomainName", nsHost, rewritten);
-            if (rewritten) {
-                const char *cHost = [rewritten UTF8String];
-                return orig_SSLSetPeerDomainName(context, cHost, strlen(cHost));
+        if (boundaryBefore && i + 7 <= inLen && strncasecmp(inStr + i, "rec.net", 7) == 0) {
+            BOOL boundaryAfter = (i + 7 == inLen || !isalnum((unsigned char)inStr[i + 7]));
+            if (boundaryAfter && o + 12 < outCap) {
+                memcpy(outBuf + o, "recflare.net", 12);
+                o += 12;
+                i += 7;
+                changed = YES;
+                continue;
             }
         }
+
+        if (o + 1 >= outCap) break;
+        outBuf[o++] = inStr[i++];
     }
-    return orig_SSLSetPeerDomainName(context, peerName, peerNameLen);
+
+    outBuf[o] = 0;
+    if (outLenOut) *outLenOut = o;
+    return changed;
 }
 
-static bool hooked_SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error) {
-    if (error) *error = NULL;
-    return true;
+static NSString *RewriteHost(NSString *host) {
+    if (!host || host.length == 0) return host;
+    const char *cstr = host.UTF8String;
+    if (!cstr) return host;
+    char buf[1024];
+    if (RewriteCStringLen(cstr, strlen(cstr), buf, sizeof(buf), NULL)) {
+        return [NSString stringWithUTF8String:buf];
+    }
+    return host;
 }
 
-static OSStatus hooked_SecTrustEvaluate(SecTrustRef trust, SecTrustResultType *result) {
-    if (result) *result = kSecTrustResultUnspecified;
-    return errSecSuccess;
+static NSURL *RewriteURL(NSURL *url) {
+    if (!url) return url;
+    NSString *host = url.host;
+    if (!host) return url;
+    NSString *newHost = RewriteHost(host);
+    if ([newHost isEqualToString:host]) return url;
+
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    if (!comps) return url;
+    comps.host = newHost;
+    NSURL *rewritten = comps.URL;
+    if (rewritten) {
+        RFLog(@"[URL] %@ -> %@", url.absoluteString, rewritten.absoluteString);
+        return rewritten;
+    }
+    return url;
 }
 
-typedef struct {
+#pragma mark - 64-bit Fishhook
+
+struct RFRebinding {
     const char *name;
     void *replacement;
-} RFRebinding;
+    void **replaced;
+};
 
-static void perform_rebinding_with_section(const struct section_64 *section,
-                                           intptr_t slide,
-                                           struct nlist_64 *symtab,
-                                           char *strtab,
-                                           uint32_t *indirect_symtab,
-                                           const RFRebinding *rebindings,
-                                           size_t count) {
+static void RebindSection(struct RFRebinding *rebindings,
+                          size_t rebindings_count,
+                          const struct section_64 *section,
+                          intptr_t slide,
+                          nlist_64 *symtab,
+                          char *strtab,
+                          uint32_t *indirect_symtab) {
     uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
     void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
 
@@ -554,13 +143,18 @@ static void perform_rebinding_with_section(const struct section_64 *section,
             symtab_index == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) {
             continue;
         }
+
         uint32_t strtab_offset = symtab[symtab_index].n_un.n_strx;
         char *symbol_name = strtab + strtab_offset;
         if (symbol_name[0] == 0 || symbol_name[1] == 0) {
             continue;
         }
-        for (size_t j = 0; j < count; j++) {
-            if (rebindings[j].replacement && strcmp(&symbol_name[1], rebindings[j].name) == 0) {
+
+        for (size_t j = 0; j < rebindings_count; j++) {
+            if (strcmp(&symbol_name[1], rebindings[j].name) == 0) {
+                if (rebindings[j].replaced != NULL && *rebindings[j].replaced == NULL) {
+                    *rebindings[j].replaced = indirect_symbol_bindings[i];
+                }
                 indirect_symbol_bindings[i] = rebindings[j].replacement;
                 break;
             }
@@ -568,126 +162,498 @@ static void perform_rebinding_with_section(const struct section_64 *section,
     }
 }
 
-static void rebind_symbols_for_image(const struct mach_header *header, intptr_t slide) {
+static void RebindImage(const struct mach_header *header,
+                        intptr_t slide,
+                        struct RFRebinding *rebindings,
+                        size_t count) {
     if (!header || header->magic != MH_MAGIC_64) return;
-    Dl_info info;
-    if (dladdr(header, &info) == 0) return;
 
-    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)header;
+    struct segment_command_64 *cur_seg_cmd = NULL;
+    struct segment_command_64 *linkedit_segment = NULL;
     struct symtab_command *symtab_cmd = NULL;
     struct dysymtab_command *dysymtab_cmd = NULL;
-    struct segment_command_64 *linkedit_segment = NULL;
 
     uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
-    for (uint32_t i = 0; i < mh64->ncmds; i++) {
-        struct load_command *lc = (struct load_command *)cur;
-        if (lc->cmd == LC_SEGMENT_64) {
-            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            if (strcmp(seg->segname, SEG_LINKEDIT) == 0) linkedit_segment = seg;
-        } else if (lc->cmd == LC_SYMTAB) {
-            symtab_cmd = (struct symtab_command *)lc;
-        } else if (lc->cmd == LC_DYSYMTAB) {
-            dysymtab_cmd = (struct dysymtab_command *)lc;
+    for (uint32_t i = 0; i < header->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
+        cur_seg_cmd = (struct segment_command_64 *)cur;
+        if (cur_seg_cmd->cmd == LC_SEGMENT_64) {
+            if (strcmp(cur_seg_cmd->segname, SEG_LINKEDIT) == 0) {
+                linkedit_segment = cur_seg_cmd;
+            }
+        } else if (cur_seg_cmd->cmd == LC_SYMTAB) {
+            symtab_cmd = (struct symtab_command *)cur_seg_cmd;
+        } else if (cur_seg_cmd->cmd == LC_DYSYMTAB) {
+            dysymtab_cmd = (struct dysymtab_command *)cur_seg_cmd;
         }
-        cur += lc->cmdsize;
     }
 
-    if (!symtab_cmd || !dysymtab_cmd || !linkedit_segment || dysymtab_cmd->nindirectsyms == 0) return;
+    if (!symtab_cmd || !dysymtab_cmd || !linkedit_segment || !dysymtab_cmd->nindirectsyms) return;
 
     uintptr_t linkedit_base = (uintptr_t)slide + linkedit_segment->vmaddr - linkedit_segment->fileoff;
-    struct nlist_64 *symtab = (struct nlist_64 *)(linkedit_base + symtab_cmd->symoff);
+    nlist_64 *symtab = (nlist_64 *)(linkedit_base + symtab_cmd->symoff);
     char *strtab = (char *)(linkedit_base + symtab_cmd->stroff);
     uint32_t *indirect_symtab = (uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
 
-    RFRebinding rebindings[] = {
-        { "getaddrinfo", orig_getaddrinfo ? (void *)hooked_getaddrinfo : NULL },
-        { "gethostbyname", orig_gethostbyname ? (void *)hooked_gethostbyname : NULL },
-        { "nw_endpoint_create_host", orig_nw_endpoint_create_host ? (void *)hooked_nw_endpoint_create_host : NULL },
-        { "CFHostCreateWithName", orig_CFHostCreateWithName ? (void *)hooked_CFHostCreateWithName : NULL },
-        { "CFURLCreateWithString", orig_CFURLCreateWithString ? (void *)hooked_CFURLCreateWithString : NULL },
-        { "SSLSetPeerDomainName", orig_SSLSetPeerDomainName ? (void *)hooked_SSLSetPeerDomainName : NULL },
-        { "SecTrustEvaluateWithError", orig_SecTrustEvaluateWithError ? (void *)hooked_SecTrustEvaluateWithError : NULL },
-        { "SecTrustEvaluate", orig_SecTrustEvaluate ? (void *)hooked_SecTrustEvaluate : NULL }
-    };
-
     cur = (uintptr_t)header + sizeof(struct mach_header_64);
-    for (uint32_t i = 0; i < mh64->ncmds; i++) {
-        struct load_command *lc = (struct load_command *)cur;
-        if (lc->cmd == LC_SEGMENT_64) {
-            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            if (strcmp(seg->segname, SEG_DATA) != 0 && strcmp(seg->segname, "__DATA_CONST") != 0) {
-                cur += lc->cmdsize;
+    for (uint32_t i = 0; i < header->ncmds; i++, cur += cur_seg_cmd->cmdsize) {
+        cur_seg_cmd = (struct segment_command_64 *)cur;
+        if (cur_seg_cmd->cmd == LC_SEGMENT_64) {
+            if (strcmp(cur_seg_cmd->segname, SEG_DATA) != 0 &&
+                strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0 &&
+                strcmp(cur_seg_cmd->segname, "__AUTH_CONST") != 0) {
                 continue;
             }
-            for (uint32_t j = 0; j < seg->nsects; j++) {
-                struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64) + j * sizeof(struct section_64));
+            for (uint32_t j = 0; j < cur_seg_cmd->nsects; j++) {
+                struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64)) + j;
                 uint32_t type = sect->flags & SECTION_TYPE;
                 if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) {
-                    perform_rebinding_with_section(sect, slide, symtab, strtab, indirect_symtab, rebindings, 8);
+                    RebindSection(rebindings, count, sect, slide, symtab, strtab, indirect_symtab);
                 }
             }
         }
-        cur += lc->cmdsize;
     }
 }
+
+#pragma mark - Global-Metadata.dat Hook
+
+typedef struct {
+    uint32_t sanity;
+    int32_t version;
+    int32_t stringLiteralOffset;
+    int32_t stringLiteralSize;
+    int32_t stringLiteralDataOffset;
+    int32_t stringLiteralDataSize;
+} RFMetadataHeader;
+
+typedef struct {
+    uint32_t length;
+    int32_t dataIndex;
+} RFStringLiteral;
+
+static int (*orig_open)(const char *, int, ...);
+static int (*orig_openat)(int, const char *, int, ...);
+static FILE *(*orig_fopen)(const char *, const char *);
+static int (*orig_stat)(const char *, struct stat *);
+
+static pthread_mutex_t gMetaMutex = PTHREAD_MUTEX_INITIALIZER;
+static BOOL gMetaPrepared = NO;
+static char gPatchedMetaPath[1024] = {0};
+
+static BOOL IsGlobalMetadataPath(const char *path) {
+    if (!path) return NO;
+    size_t len = strlen(path);
+    const char *suffix = "global-metadata.dat";
+    size_t slen = strlen(suffix);
+    if (len < slen) return NO;
+    if (strcmp(path + len - slen, suffix) != 0) return NO;
+    if (len > slen && path[len - slen - 1] != '/') return NO;
+    return YES;
+}
+
+static const char *PreparePatchedMetadata(const char *origPath) {
+    if (!origPath || !orig_open) return origPath;
+
+    pthread_mutex_lock(&gMetaMutex);
+    if (gMetaPrepared) {
+        const char *res = (gPatchedMetaPath[0] != 0) ? gPatchedMetaPath : origPath;
+        pthread_mutex_unlock(&gMetaMutex);
+        return res;
+    }
+    gMetaPrepared = YES;
+
+    int fd = orig_open(origPath, O_RDONLY);
+    if (fd < 0) {
+        RFLog(@"[Metadata] Failed to open %s", origPath);
+        pthread_mutex_unlock(&gMetaMutex);
+        return origPath;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(RFMetadataHeader)) {
+        close(fd);
+        pthread_mutex_unlock(&gMetaMutex);
+        return origPath;
+    }
+
+    size_t fileSize = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(fileSize);
+    if (!buf) {
+        close(fd);
+        pthread_mutex_unlock(&gMetaMutex);
+        return origPath;
+    }
+
+    size_t totalRead = 0;
+    while (totalRead < fileSize) {
+        ssize_t n = read(fd, buf + totalRead, fileSize - totalRead);
+        if (n <= 0) break;
+        totalRead += (size_t)n;
+    }
+    close(fd);
+
+    if (totalRead != fileSize) {
+        free(buf);
+        pthread_mutex_unlock(&gMetaMutex);
+        return origPath;
+    }
+
+    RFMetadataHeader *hdr = (RFMetadataHeader *)buf;
+    RFLog(@"[Metadata] Loaded %s (size=%zu, sanity=0x%08x, ver=%d)",
+          origPath, fileSize, hdr->sanity, hdr->version);
+
+    if (hdr->sanity != 0xFAB11BAF ||
+        hdr->stringLiteralOffset < 0 || hdr->stringLiteralSize <= 0 ||
+        hdr->stringLiteralDataOffset < 0 || hdr->stringLiteralDataSize <= 0 ||
+        (size_t)hdr->stringLiteralOffset + (size_t)hdr->stringLiteralSize > fileSize ||
+        (size_t)hdr->stringLiteralDataOffset + (size_t)hdr->stringLiteralDataSize > fileSize) {
+        RFLog(@"[Metadata] Header check failed or obfuscated, skipping");
+        free(buf);
+        pthread_mutex_unlock(&gMetaMutex);
+        return origPath;
+    }
+
+    RFStringLiteral *literals = (RFStringLiteral *)(buf + hdr->stringLiteralOffset);
+    size_t literalCount = (size_t)hdr->stringLiteralSize / sizeof(RFStringLiteral);
+    uint8_t *strData = buf + hdr->stringLiteralDataOffset;
+
+    size_t appendCap = 65536;
+    size_t appendUsed = 0;
+    uint8_t *appendBuf = (uint8_t *)malloc(appendCap);
+    if (!appendBuf) {
+        free(buf);
+        pthread_mutex_unlock(&gMetaMutex);
+        return origPath;
+    }
+
+    int patchedCount = 0;
+    char srcTmp[4096];
+    char dstTmp[4096];
+
+    for (size_t i = 0; i < literalCount; i++) {
+        uint32_t len = literals[i].length;
+        int32_t dataIdx = literals[i].dataIndex;
+        if (len == 0 || len >= sizeof(srcTmp) - 1 || dataIdx < 0) continue;
+        if ((size_t)hdr->stringLiteralDataOffset + (size_t)dataIdx + (size_t)len > fileSize) continue;
+
+        memcpy(srcTmp, strData + dataIdx, len);
+        srcTmp[len] = 0;
+
+        size_t newLen = 0;
+        if (RewriteCStringLen(srcTmp, len, dstTmp, sizeof(dstTmp), &newLen)) {
+            if (appendUsed + newLen > appendCap) {
+                size_t nextCap = appendCap * 2;
+                while (nextCap < appendUsed + newLen) nextCap *= 2;
+                uint8_t *nextBuf = (uint8_t *)realloc(appendBuf, nextCap);
+                if (!nextBuf) break;
+                appendBuf = nextBuf;
+                appendCap = nextCap;
+            }
+
+            size_t newOffsetInFile = fileSize + appendUsed;
+            memcpy(appendBuf + appendUsed, dstTmp, newLen);
+            appendUsed += newLen;
+
+            literals[i].dataIndex = (int32_t)(newOffsetInFile - (size_t)hdr->stringLiteralDataOffset);
+            literals[i].length = (uint32_t)newLen;
+
+            if (patchedCount < 25) {
+                RFLog(@"[Metadata] Patched: %s -> %s", srcTmp, dstTmp);
+            }
+            patchedCount++;
+        }
+    }
+
+    RFLog(@"[Metadata] Total patched string literals: %d", patchedCount);
+
+    if (patchedCount > 0) {
+        const char *home = getenv("HOME");
+        char outPath[1024];
+        if (home && home[0] != 0) {
+            snprintf(outPath, sizeof(outPath), "%s/Library/Caches/recflare_metadata.dat", home);
+        } else {
+            snprintf(outPath, sizeof(outPath), "/tmp/recflare_metadata.dat");
+        }
+
+        int outFd = orig_open(outPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (outFd >= 0) {
+            size_t w1 = 0;
+            while (w1 < fileSize) {
+                ssize_t n = write(outFd, buf + w1, fileSize - w1);
+                if (n <= 0) break;
+                w1 += (size_t)n;
+            }
+            size_t w2 = 0;
+            while (w2 < appendUsed) {
+                ssize_t n = write(outFd, appendBuf + w2, appendUsed - w2);
+                if (n <= 0) break;
+                w2 += (size_t)n;
+            }
+            close(outFd);
+
+            if (w1 == fileSize && w2 == appendUsed) {
+                strncpy(gPatchedMetaPath, outPath, sizeof(gPatchedMetaPath) - 1);
+                gPatchedMetaPath[sizeof(gPatchedMetaPath) - 1] = 0;
+                RFLog(@"[Metadata] Saved patched file to %s", gPatchedMetaPath);
+            }
+        }
+    }
+
+    free(appendBuf);
+    free(buf);
+    const char *res = (gPatchedMetaPath[0] != 0) ? gPatchedMetaPath : origPath;
+    pthread_mutex_unlock(&gMetaMutex);
+    return res;
+}
+
+static int hook_open(const char *path, int oflag, ...) {
+    const char *target = path;
+    if (IsGlobalMetadataPath(path)) {
+        target = PreparePatchedMetadata(path);
+    }
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode_t mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+        return orig_open(target, oflag, mode);
+    }
+    return orig_open(target, oflag);
+}
+
+static int hook_openat(int dirfd, const char *path, int oflag, ...) {
+    const char *target = path;
+    if (IsGlobalMetadataPath(path)) {
+        target = PreparePatchedMetadata(path);
+    }
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode_t mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+        return orig_openat(dirfd, target, oflag, mode);
+    }
+    return orig_openat(dirfd, target, oflag);
+}
+
+static FILE *hook_fopen(const char *path, const char *mode) {
+    const char *target = path;
+    if (IsGlobalMetadataPath(path)) {
+        target = PreparePatchedMetadata(path);
+    }
+    return orig_fopen(target, mode);
+}
+
+static int hook_stat(const char *path, struct stat *buf) {
+    const char *target = path;
+    if (IsGlobalMetadataPath(path)) {
+        target = PreparePatchedMetadata(path);
+    }
+    return orig_stat(target, buf);
+}
+
+#pragma mark - C / Network / TLS Hooks
+
+static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+static struct hostent *(*orig_gethostbyname)(const char *);
+static void *(*orig_nw_endpoint_create_host)(const char *, const char *);
+static CFHostRef (*orig_CFHostCreateWithName)(CFAllocatorRef, CFStringRef);
+static CFURLRef (*orig_CFURLCreateWithString)(CFAllocatorRef, CFStringRef, CFURLRef);
+static OSStatus (*orig_SSLSetPeerDomainName)(void *, const char *, size_t);
+static bool (*orig_SecTrustEvaluateWithError)(SecTrustRef, CFErrorRef *);
+static OSStatus (*orig_SecTrustEvaluate)(SecTrustRef, SecTrustResultType *);
+
+static int hook_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+    if (node) {
+        char buf[1024];
+        if (RewriteCStringLen(node, strlen(node), buf, sizeof(buf), NULL)) {
+            RFLog(@"[getaddrinfo] %s -> %s", node, buf);
+            return orig_getaddrinfo(buf, service, hints, res);
+        }
+    }
+    return orig_getaddrinfo(node, service, hints, res);
+}
+
+static struct hostent *hook_gethostbyname(const char *name) {
+    if (name) {
+        char buf[1024];
+        if (RewriteCStringLen(name, strlen(name), buf, sizeof(buf), NULL)) {
+            RFLog(@"[gethostbyname] %s -> %s", name, buf);
+            return orig_gethostbyname(buf);
+        }
+    }
+    return orig_gethostbyname(name);
+}
+
+static void *hook_nw_endpoint_create_host(const char *hostname, const char *port) {
+    if (hostname) {
+        char buf[1024];
+        if (RewriteCStringLen(hostname, strlen(hostname), buf, sizeof(buf), NULL)) {
+            RFLog(@"[nw_endpoint] %s -> %s", hostname, buf);
+            return orig_nw_endpoint_create_host(buf, port);
+        }
+    }
+    return orig_nw_endpoint_create_host(hostname, port);
+}
+
+static CFHostRef hook_CFHostCreateWithName(CFAllocatorRef allocator, CFStringRef hostname) {
+    if (hostname) {
+        NSString *nsHost = (__bridge NSString *)hostname;
+        NSString *newHost = RewriteHost(nsHost);
+        if (![newHost isEqualToString:nsHost]) {
+            RFLog(@"[CFHost] %@ -> %@", nsHost, newHost);
+            return orig_CFHostCreateWithName(allocator, (__bridge CFStringRef)newHost);
+        }
+    }
+    return orig_CFHostCreateWithName(allocator, hostname);
+}
+
+static CFURLRef hook_CFURLCreateWithString(CFAllocatorRef allocator, CFStringRef URLString, CFURLRef baseURL) {
+    CFURLRef res = orig_CFURLCreateWithString(allocator, URLString, baseURL);
+    if (res) {
+        NSURL *nsURL = (__bridge NSURL *)res;
+        NSURL *rewritten = RewriteURL(nsURL);
+        if (rewritten && rewritten != nsURL) {
+            CFRelease(res);
+            return (__bridge_retained CFURLRef)rewritten;
+        }
+    }
+    return res;
+}
+
+static OSStatus hook_SSLSetPeerDomainName(void *context, const char *peerName, size_t peerNameLen) {
+    if (peerName && peerNameLen > 0) {
+        char buf[1024];
+        size_t newLen = 0;
+        if (RewriteCStringLen(peerName, peerNameLen, buf, sizeof(buf), &newLen)) {
+            RFLog(@"[SSLSetPeerDomainName] %.*s -> %s", (int)peerNameLen, peerName, buf);
+            return orig_SSLSetPeerDomainName(context, buf, newLen);
+        }
+    }
+    return orig_SSLSetPeerDomainName(context, peerName, peerNameLen);
+}
+
+static bool hook_SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error) {
+    if (error) *error = NULL;
+    return true;
+}
+
+static OSStatus hook_SecTrustEvaluate(SecTrustRef trust, SecTrustResultType *result) {
+    if (result) *result = kSecTrustResultProceed;
+    return errSecSuccess;
+}
+
+static void DyldImageAdded(const struct mach_header *header, intptr_t slide) {
+    struct RFRebinding rebindings[] = {
+        {"open", (void *)hook_open, (void **)&orig_open},
+        {"openat", (void *)hook_openat, (void **)&orig_openat},
+        {"fopen", (void *)hook_fopen, (void **)&orig_fopen},
+        {"stat", (void *)hook_stat, (void **)&orig_stat},
+        {"getaddrinfo", (void *)hook_getaddrinfo, (void **)&orig_getaddrinfo},
+        {"gethostbyname", (void *)hook_gethostbyname, (void **)&orig_gethostbyname},
+        {"nw_endpoint_create_host", (void *)hook_nw_endpoint_create_host, (void **)&orig_nw_endpoint_create_host},
+        {"CFHostCreateWithName", (void *)hook_CFHostCreateWithName, (void **)&orig_CFHostCreateWithName},
+        {"CFURLCreateWithString", (void *)hook_CFURLCreateWithString, (void **)&orig_CFURLCreateWithString},
+        {"SSLSetPeerDomainName", (void *)hook_SSLSetPeerDomainName, (void **)&orig_SSLSetPeerDomainName},
+        {"SecTrustEvaluateWithError", (void *)hook_SecTrustEvaluateWithError, (void **)&orig_SecTrustEvaluateWithError},
+        {"SecTrustEvaluate", (void *)hook_SecTrustEvaluate, (void **)&orig_SecTrustEvaluate},
+    };
+    RebindImage(header, slide, rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
+}
+
+#pragma mark - Objective-C Method Swizzling
+
+static void SwizzleInstanceMethod(Class cls, SEL origSel, IMP newImp, IMP *outOrig) {
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, origSel);
+    if (!m) return;
+    *outOrig = method_getImplementation(m);
+    method_setImplementation(m, newImp);
+}
+
+static void SwizzleClassMethod(Class cls, SEL origSel, IMP newImp, IMP *outOrig) {
+    if (!cls) return;
+    Method m = class_getClassMethod(cls, origSel);
+    if (!m) return;
+    *outOrig = method_getImplementation(m);
+    method_setImplementation(m, newImp);
+}
+
+static id (*orig_NSURL_initWithString_rel)(id, SEL, NSString *, NSURL *);
+static id hook_NSURL_initWithString_rel(id self, SEL _cmd, NSString *str, NSURL *baseURL) {
+    id res = orig_NSURL_initWithString_rel(self, _cmd, str, baseURL);
+    if (res) {
+        NSURL *rewritten = RewriteURL((NSURL *)res);
+        if (rewritten != res) return rewritten;
+    }
+    return res;
+}
+
+static id (*orig_NSURL_URLWithString_rel)(id, SEL, NSString *, NSURL *);
+static id hook_NSURL_URLWithString_rel(id self, SEL _cmd, NSString *str, NSURL *baseURL) {
+    id res = orig_NSURL_URLWithString_rel(self, _cmd, str, baseURL);
+    if (res) {
+        NSURL *rewritten = RewriteURL((NSURL *)res);
+        if (rewritten != res) return rewritten;
+    }
+    return res;
+}
+
+static void (*orig_NSURLComponents_setHost)(id, SEL, NSString *);
+static void hook_NSURLComponents_setHost(id self, SEL _cmd, NSString *host) {
+    orig_NSURLComponents_setHost(self, _cmd, RewriteHost(host));
+}
+
+static id (*orig_NSURLRequest_initWithURL_cache_timeout)(id, SEL, NSURL *, NSURLRequestCachePolicy, NSTimeInterval);
+static id hook_NSURLRequest_initWithURL_cache_timeout(id self, SEL _cmd, NSURL *url, NSURLRequestCachePolicy policy, NSTimeInterval timeout) {
+    return orig_NSURLRequest_initWithURL_cache_timeout(self, _cmd, RewriteURL(url), policy, timeout);
+}
+
+static void (*orig_NSMutableURLRequest_setURL)(id, SEL, NSURL *);
+static void hook_NSMutableURLRequest_setURL(id self, SEL _cmd, NSURL *url) {
+    orig_NSMutableURLRequest_setURL(self, _cmd, RewriteURL(url));
+}
+
+static id (*orig_NSURLSession_dataTaskWithRequest_comp)(id, SEL, NSURLRequest *, id);
+static id hook_NSURLSession_dataTaskWithRequest_comp(id self, SEL _cmd, NSURLRequest *req, id completion) {
+    if (req.URL) {
+        NSURL *rewritten = RewriteURL(req.URL);
+        if (rewritten != req.URL) {
+            NSMutableURLRequest *mreq = [req mutableCopy];
+            mreq.URL = rewritten;
+            req = mreq;
+        }
+    }
+    return orig_NSURLSession_dataTaskWithRequest_comp(self, _cmd, req, completion);
+}
+
+static id (*orig_NSURLSession_dataTaskWithURL_comp)(id, SEL, NSURL *, id);
+static id hook_NSURLSession_dataTaskWithURL_comp(id self, SEL _cmd, NSURL *url, id completion) {
+    return orig_NSURLSession_dataTaskWithURL_comp(self, _cmd, RewriteURL(url), completion);
+}
+
+#pragma mark - Constructor
 
 __attribute__((constructor))
 static void RecFlareInit(void) {
     @autoreleasepool {
-        [[NSFileManager defaultManager] removeItemAtPath:LogFilePath() error:nil];
-        RFLog(@"[RecFlare] Plugin loaded");
+        RFLog(@"Plugin loaded");
 
-        sHookedDelegateClasses = [NSMutableSet new];
+        SwizzleInstanceMethod([NSURL class], @selector(initWithString:relativeToURL:),
+                              (IMP)hook_NSURL_initWithString_rel, (IMP *)&orig_NSURL_initWithString_rel);
+        SwizzleClassMethod([NSURL class], @selector(URLWithString:relativeToURL:),
+                           (IMP)hook_NSURL_URLWithString_rel, (IMP *)&orig_NSURL_URLWithString_rel);
+        SwizzleInstanceMethod([NSURLComponents class], @selector(setHost:),
+                              (IMP)hook_NSURLComponents_setHost, (IMP *)&orig_NSURLComponents_setHost);
+        SwizzleInstanceMethod([NSURLRequest class], @selector(initWithURL:cachePolicy:timeoutInterval:),
+                              (IMP)hook_NSURLRequest_initWithURL_cache_timeout, (IMP *)&orig_NSURLRequest_initWithURL_cache_timeout);
+        SwizzleInstanceMethod([NSMutableURLRequest class], @selector(setURL:),
+                              (IMP)hook_NSMutableURLRequest_setURL, (IMP *)&orig_NSMutableURLRequest_setURL);
+        SwizzleInstanceMethod([NSURLSession class], @selector(dataTaskWithRequest:completionHandler:),
+                              (IMP)hook_NSURLSession_dataTaskWithRequest_comp, (IMP *)&orig_NSURLSession_dataTaskWithRequest_comp);
+        SwizzleInstanceMethod([NSURLSession class], @selector(dataTaskWithURL:completionHandler:),
+                              (IMP)hook_NSURLSession_dataTaskWithURL_comp, (IMP *)&orig_NSURLSession_dataTaskWithURL_comp);
 
-        SwizzleClassMethod([NSURL class], @selector(URLWithString:), @selector(rf_URLWithString:));
-        SwizzleClassMethod([NSURL class], @selector(URLWithString:relativeToURL:), @selector(rf_URLWithString:relativeToURL:));
-        SwizzleInstanceMethod([NSURL class], @selector(initWithString:), @selector(rf_initWithString:));
-        SwizzleInstanceMethod([NSURL class], @selector(initWithString:relativeToURL:), @selector(rf_initWithString:relativeToURL:));
-
-        Class compCls = [[NSURLComponents new] class];
-        SwizzleClassMethod([NSURLComponents class], @selector(componentsWithString:), @selector(rf_componentsWithString:));
-        SwizzleClassMethod([NSURLComponents class], @selector(componentsWithURL:resolvingAgainstBaseURL:), @selector(rf_componentsWithURL:resolvingAgainstBaseURL:));
-        SwizzleInstanceMethod([NSURLComponents class], @selector(initWithString:), @selector(rf_initWithString:));
-        SwizzleInstanceMethod(compCls, @selector(setHost:), @selector(rf_setHost:));
-        if (compCls != [NSURLComponents class]) {
-            SwizzleInstanceMethod([NSURLComponents class], @selector(setHost:), @selector(rf_setHost:));
-        }
-
-        SwizzleClassMethod([NSURLRequest class], @selector(requestWithURL:), @selector(rf_requestWithURL:));
-        SwizzleClassMethod([NSURLRequest class], @selector(requestWithURL:cachePolicy:timeoutInterval:), @selector(rf_requestWithURL:cachePolicy:timeoutInterval:));
-        SwizzleInstanceMethod([NSURLRequest class], @selector(initWithURL:), @selector(rf_initWithURL:));
-        SwizzleInstanceMethod([NSURLRequest class], @selector(initWithURL:cachePolicy:timeoutInterval:), @selector(rf_initWithURL:cachePolicy:timeoutInterval:));
-        SwizzleInstanceMethod([NSMutableURLRequest class], @selector(setURL:), @selector(rf_setURL:));
-
-        SwizzleClassMethod([NSURLSession class], @selector(sessionWithConfiguration:delegate:delegateQueue:), @selector(rf_sessionWithConfiguration:delegate:delegateQueue:));
-        Class sessCls = [[NSURLSession sharedSession] class];
-        SwizzleInstanceMethod(sessCls, @selector(dataTaskWithURL:), @selector(rf_dataTaskWithURL:));
-        SwizzleInstanceMethod(sessCls, @selector(dataTaskWithURL:completionHandler:), @selector(rf_dataTaskWithURL:completionHandler:));
-        SwizzleInstanceMethod(sessCls, @selector(dataTaskWithRequest:), @selector(rf_dataTaskWithRequest:));
-        SwizzleInstanceMethod(sessCls, @selector(dataTaskWithRequest:completionHandler:), @selector(rf_dataTaskWithRequest:completionHandler:));
-        SwizzleInstanceMethod(sessCls, @selector(downloadTaskWithURL:), @selector(rf_downloadTaskWithURL:));
-        SwizzleInstanceMethod(sessCls, @selector(downloadTaskWithURL:completionHandler:), @selector(rf_downloadTaskWithURL:completionHandler:));
-        SwizzleInstanceMethod(sessCls, @selector(downloadTaskWithRequest:), @selector(rf_downloadTaskWithRequest:));
-        SwizzleInstanceMethod(sessCls, @selector(downloadTaskWithRequest:completionHandler:), @selector(rf_downloadTaskWithRequest:completionHandler:));
-        SwizzleInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:), @selector(rf_uploadTaskWithRequest:fromData:));
-        SwizzleInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromData:completionHandler:), @selector(rf_uploadTaskWithRequest:fromData:completionHandler:));
-        SwizzleInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromFile:), @selector(rf_uploadTaskWithRequest:fromFile:));
-        SwizzleInstanceMethod(sessCls, @selector(uploadTaskWithRequest:fromFile:completionHandler:), @selector(rf_uploadTaskWithRequest:fromFile:completionHandler:));
-        SwizzleInstanceMethod(sessCls, @selector(uploadTaskWithStreamedRequest:), @selector(rf_uploadTaskWithStreamedRequest:));
-        SwizzleInstanceMethod(sessCls, @selector(webSocketTaskWithURL:), @selector(rf_webSocketTaskWithURL:));
-        SwizzleInstanceMethod(sessCls, @selector(webSocketTaskWithURL:protocols:), @selector(rf_webSocketTaskWithURL:protocols:));
-
-        orig_getaddrinfo = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))dlsym(RTLD_DEFAULT, "getaddrinfo");
-        orig_gethostbyname = (struct hostent *(*)(const char *))dlsym(RTLD_DEFAULT, "gethostbyname");
-        orig_nw_endpoint_create_host = (void *(*)(const char *, const char *))dlsym(RTLD_DEFAULT, "nw_endpoint_create_host");
-        orig_CFHostCreateWithName = (void *(*)(CFAllocatorRef, CFStringRef))dlsym(RTLD_DEFAULT, "CFHostCreateWithName");
-        orig_CFURLCreateWithString = (CFURLRef (*)(CFAllocatorRef, CFStringRef, CFURLRef))dlsym(RTLD_DEFAULT, "CFURLCreateWithString");
-        orig_SSLSetPeerDomainName = (OSStatus (*)(void *, const char *, size_t))dlsym(RTLD_DEFAULT, "SSLSetPeerDomainName");
-        orig_SecTrustEvaluateWithError = (bool (*)(SecTrustRef, CFErrorRef *))dlsym(RTLD_DEFAULT, "SecTrustEvaluateWithError");
-        orig_SecTrustEvaluate = (OSStatus (*)(SecTrustRef, SecTrustResultType *))dlsym(RTLD_DEFAULT, "SecTrustEvaluate");
-        _dyld_register_func_for_add_image(rebind_symbols_for_image);
-        RFLog(@"[RecFlare] Hooks ready");
-
-        StartIL2CPPPatcher();
+        _dyld_register_func_for_add_image(DyldImageAdded);
+        RFLog(@"Hooks ready");
     }
 }
