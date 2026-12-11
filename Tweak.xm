@@ -131,7 +131,7 @@ static void RebindSection(struct RFRebinding *rebindings,
                           size_t rebindings_count,
                           const struct section_64 *section,
                           intptr_t slide,
-                          nlist_64 *symtab,
+                          struct nlist_64 *symtab,
                           char *strtab,
                           uint32_t *indirect_symtab) {
     uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
@@ -190,7 +190,7 @@ static void RebindImage(const struct mach_header *header,
     if (!symtab_cmd || !dysymtab_cmd || !linkedit_segment || !dysymtab_cmd->nindirectsyms) return;
 
     uintptr_t linkedit_base = (uintptr_t)slide + linkedit_segment->vmaddr - linkedit_segment->fileoff;
-    nlist_64 *symtab = (nlist_64 *)(linkedit_base + symtab_cmd->symoff);
+    struct nlist_64 *symtab = (struct nlist_64 *)(linkedit_base + symtab_cmd->symoff);
     char *strtab = (char *)(linkedit_base + symtab_cmd->stroff);
     uint32_t *indirect_symtab = (uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
 
