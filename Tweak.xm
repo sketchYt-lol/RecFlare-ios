@@ -159,6 +159,8 @@ static NSURLRequest *RewriteRequest(NSString *source, NSURLRequest *request) {
 #pragma mark - IL2CPP String Literal Patcher
 
 static void *(*p_il2cpp_domain_get)(void);
+static void *(*p_il2cpp_thread_attach)(void *domain);
+static void (*p_il2cpp_thread_detach)(void *thread);
 static void *(*p_il2cpp_string_new)(const char *str);
 static uint32_t (*p_il2cpp_gchandle_new)(void *obj, bool pinned);
 
@@ -186,43 +188,54 @@ static void ScanAndPatchUnityData(void) {
             if (lc->cmd == LC_SEGMENT_64) {
                 struct segment_command_64 *seg = (struct segment_command_64 *)lc;
                 if (strcmp(seg->segname, SEG_DATA) == 0) {
-                    uintptr_t start = (uintptr_t)slide + seg->vmaddr;
-                    uintptr_t end = start + seg->vmsize;
-                    for (uintptr_t addr = start; addr + sizeof(uintptr_t) <= end; addr += sizeof(uintptr_t)) {
-                        uintptr_t candidate = *(uintptr_t *)addr;
-                        if (candidate < 0x100000000ULL || (candidate & 0x7) != 0) continue;
-
-                        uint8_t headerBuf[24];
-                        vm_size_t outSize = 0;
-                        if (vm_read_overwrite(mach_task_self(), (vm_address_t)candidate, sizeof(headerBuf), (vm_address_t)headerBuf, &outSize) != KERN_SUCCESS || outSize != sizeof(headerBuf)) {
+                    for (uint32_t j = 0; j < seg->nsects; j++) {
+                        struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64) + j * sizeof(struct section_64));
+                        if (strcmp(sect->sectname, "__data") != 0 &&
+                            strcmp(sect->sectname, "__bss") != 0 &&
+                            strcmp(sect->sectname, "__common") != 0) {
                             continue;
                         }
-                        if (*(void **)headerBuf != stringKlass) continue;
+                        uintptr_t start = (uintptr_t)slide + sect->addr;
+                        uintptr_t end = start + sect->size;
+                        for (uintptr_t addr = start; addr + sizeof(uintptr_t) <= end; addr += sizeof(uintptr_t)) {
+                            uintptr_t candidate = 0;
+                            vm_size_t outSize = 0;
+                            if (vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof(candidate), (vm_address_t)&candidate, &outSize) != KERN_SUCCESS || outSize != sizeof(candidate)) {
+                                continue;
+                            }
+                            if (candidate < 0x100000000ULL || (candidate & 0x7) != 0) continue;
 
-                        int32_t len = *(int32_t *)(headerBuf + 0x10);
-                        if (len < 7 || len > 512) continue;
+                            uint8_t headerBuf[24];
+                            if (vm_read_overwrite(mach_task_self(), (vm_address_t)candidate, sizeof(headerBuf), (vm_address_t)headerBuf, &outSize) != KERN_SUCCESS || outSize != sizeof(headerBuf)) {
+                                continue;
+                            }
+                            if (*(void **)headerBuf != stringKlass) continue;
 
-                        size_t byteLen = (size_t)len * 2;
-                        uint16_t *utf16 = (uint16_t *)malloc(byteLen);
-                        if (!utf16) continue;
-                        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(candidate + 0x14), byteLen, (vm_address_t)utf16, &outSize) == KERN_SUCCESS && outSize == byteLen) {
-                            @autoreleasepool {
-                                NSString *str = [[NSString alloc] initWithBytes:utf16 length:byteLen encoding:NSUTF16LittleEndianStringEncoding];
-                                if (str && ([str rangeOfString:@"rec.net" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                                            [str rangeOfString:@"recroom.net" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-                                    NSString *rewritten = RewriteBareOrURLString(str);
-                                    if (rewritten) {
-                                        void *newStr = p_il2cpp_string_new([rewritten UTF8String]);
-                                        if (newStr) {
-                                            if (p_il2cpp_gchandle_new) p_il2cpp_gchandle_new(newStr, true);
-                                            *(uintptr_t *)addr = (uintptr_t)newStr;
-                                            RFLog([NSString stringWithFormat:@"[IL2CPP] Patched %@ -> %@", str, rewritten]);
+                            int32_t len = *(int32_t *)(headerBuf + 0x10);
+                            if (len < 7 || len > 512) continue;
+
+                            size_t byteLen = (size_t)len * 2;
+                            uint16_t *utf16 = (uint16_t *)malloc(byteLen);
+                            if (!utf16) continue;
+                            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(candidate + 0x14), byteLen, (vm_address_t)utf16, &outSize) == KERN_SUCCESS && outSize == byteLen) {
+                                @autoreleasepool {
+                                    NSString *str = [[NSString alloc] initWithBytes:utf16 length:byteLen encoding:NSUTF16LittleEndianStringEncoding];
+                                    if (str && ([str rangeOfString:@"rec.net" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                                [str rangeOfString:@"recroom.net" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                                        NSString *rewritten = RewriteBareOrURLString(str);
+                                        if (rewritten) {
+                                            void *newStr = p_il2cpp_string_new([rewritten UTF8String]);
+                                            if (newStr) {
+                                                if (p_il2cpp_gchandle_new) p_il2cpp_gchandle_new(newStr, true);
+                                                *(uintptr_t *)addr = (uintptr_t)newStr;
+                                                RFLog([NSString stringWithFormat:@"[IL2CPP] Patched %@ -> %@", str, rewritten]);
+                                            }
                                         }
                                     }
                                 }
                             }
+                            free(utf16);
                         }
-                        free(utf16);
                     }
                 }
             }
@@ -236,14 +249,22 @@ static void StartIL2CPPPatcher(void) {
         for (int attempt = 0; attempt < 100; attempt++) {
             if (!p_il2cpp_domain_get) {
                 p_il2cpp_domain_get = (void *(*)(void))dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+                p_il2cpp_thread_attach = (void *(*)(void *))dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
+                p_il2cpp_thread_detach = (void (*)(void *))dlsym(RTLD_DEFAULT, "il2cpp_thread_detach");
                 p_il2cpp_string_new = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "il2cpp_string_new");
                 p_il2cpp_gchandle_new = (uint32_t (*)(void *, bool))dlsym(RTLD_DEFAULT, "il2cpp_gchandle_new");
             }
-            if (p_il2cpp_domain_get && p_il2cpp_string_new && p_il2cpp_domain_get()) {
-                RFLog(@"[IL2CPP] Domain ready, scanning __DATA");
+            void *dom = p_il2cpp_domain_get ? p_il2cpp_domain_get() : NULL;
+            if (dom && p_il2cpp_string_new && p_il2cpp_thread_attach) {
+                usleep(500000);
+                void *thread = p_il2cpp_thread_attach(dom);
+                RFLog(@"[IL2CPP] Attached, scanning __DATA");
                 for (int pass = 0; pass < 10; pass++) {
                     ScanAndPatchUnityData();
                     usleep(500000);
+                }
+                if (p_il2cpp_thread_detach && thread) {
+                    p_il2cpp_thread_detach(thread);
                 }
                 return;
             }
