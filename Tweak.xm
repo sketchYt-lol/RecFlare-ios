@@ -159,6 +159,7 @@ static NSURLRequest *RewriteRequest(NSString *source, NSURLRequest *request) {
 #pragma mark - IL2CPP String Literal Patcher
 
 static void *(*p_il2cpp_domain_get)(void);
+static void *(*p_il2cpp_thread_current)(void);
 static void *(*p_il2cpp_thread_attach)(void *domain);
 static void (*p_il2cpp_thread_detach)(void *thread);
 static void *(*p_il2cpp_string_new)(const char *str);
@@ -244,33 +245,44 @@ static void ScanAndPatchUnityData(void) {
     }
 }
 
-static void StartIL2CPPPatcher(void) {
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        for (int attempt = 0; attempt < 100; attempt++) {
-            if (!p_il2cpp_domain_get) {
-                p_il2cpp_domain_get = (void *(*)(void))dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-                p_il2cpp_thread_attach = (void *(*)(void *))dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
-                p_il2cpp_thread_detach = (void (*)(void *))dlsym(RTLD_DEFAULT, "il2cpp_thread_detach");
-                p_il2cpp_string_new = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "il2cpp_string_new");
-                p_il2cpp_gchandle_new = (uint32_t (*)(void *, bool))dlsym(RTLD_DEFAULT, "il2cpp_gchandle_new");
-            }
-            void *dom = p_il2cpp_domain_get ? p_il2cpp_domain_get() : NULL;
-            if (dom && p_il2cpp_string_new && p_il2cpp_thread_attach) {
-                usleep(500000);
-                void *thread = p_il2cpp_thread_attach(dom);
-                RFLog(@"[IL2CPP] Attached, scanning __DATA");
-                for (int pass = 0; pass < 10; pass++) {
-                    ScanAndPatchUnityData();
-                    usleep(500000);
-                }
-                if (p_il2cpp_thread_detach && thread) {
-                    p_il2cpp_thread_detach(thread);
-                }
-                return;
-            }
-            usleep(100000);
+static void RunIL2CPPPass(int remaining) {
+    if (!p_il2cpp_domain_get) {
+        p_il2cpp_domain_get = (void *(*)(void))dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+        p_il2cpp_thread_current = (void *(*)(void))dlsym(RTLD_DEFAULT, "il2cpp_thread_current");
+        p_il2cpp_thread_attach = (void *(*)(void *))dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
+        p_il2cpp_thread_detach = (void (*)(void *))dlsym(RTLD_DEFAULT, "il2cpp_thread_detach");
+        p_il2cpp_string_new = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "il2cpp_string_new");
+        p_il2cpp_gchandle_new = (uint32_t (*)(void *, bool))dlsym(RTLD_DEFAULT, "il2cpp_gchandle_new");
+        RFLog([NSString stringWithFormat:@"[IL2CPP] Symbols: dom=%p str=%p attach=%p", p_il2cpp_domain_get, p_il2cpp_string_new, p_il2cpp_thread_attach]);
+    }
+
+    void *dom = p_il2cpp_domain_get ? p_il2cpp_domain_get() : NULL;
+    if (dom && p_il2cpp_string_new) {
+        BOOL attachedHere = NO;
+        void *thread = p_il2cpp_thread_current ? p_il2cpp_thread_current() : NULL;
+        if (!thread && p_il2cpp_thread_attach) {
+            RFLog(@"[IL2CPP] Attaching thread...");
+            thread = p_il2cpp_thread_attach(dom);
+            attachedHere = YES;
         }
-        RFLog(@"[IL2CPP] Timed out waiting for il2cpp_domain_get");
+        RFLog(@"[IL2CPP] Scanning __DATA...");
+        ScanAndPatchUnityData();
+        RFLog(@"[IL2CPP] Scan complete");
+        if (attachedHere && p_il2cpp_thread_detach && thread) {
+            p_il2cpp_thread_detach(thread);
+        }
+    }
+
+    if (remaining > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            RunIL2CPPPass(remaining - 1);
+        });
+    }
+}
+
+static void StartIL2CPPPatcher(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        RunIL2CPPPass(5);
     });
 }
 
@@ -662,6 +674,7 @@ static void RecFlareInit(void) {
         orig_SecTrustEvaluateWithError = (bool (*)(SecTrustRef, CFErrorRef *))dlsym(RTLD_DEFAULT, "SecTrustEvaluateWithError");
         orig_SecTrustEvaluate = (OSStatus (*)(SecTrustRef, SecTrustResultType *))dlsym(RTLD_DEFAULT, "SecTrustEvaluate");
         _dyld_register_func_for_add_image(rebind_symbols_for_image);
+        RFLog(@"[RecFlare] Hooks ready");
 
         StartIL2CPPPatcher();
     }
